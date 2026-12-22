@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds install next to the release app, and the exported Player lets adb
+     start a game directly (integer extra "set": the game's position in the carousel). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:label="Hyper 64 debug" tools:replace="android:label">
+        <activity android:name=".Player" android:exported="true" tools:replace="android:exported" />
+    </application>
+</manifest>

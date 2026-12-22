@@ -41,7 +41,7 @@ Requirements: JDK 21, Android SDK platform 37.2, build tools 37.0.0, NDK 30.0.16
 
 Clone with `git clone --recursive`, or run `git submodule update --init` afterwards. The MAME core is compiled from the `third_party/mame` submodule, libretro/mame pinned at cc989eb (MAME 0.289), by `scripts/build_mame_core.sh`. The script builds only `src/mame/snk/hng64.cpp` (`SUBTARGET=hng64`) for arm64-v8a with the project's NDK and copies the stripped result into the APK as `libmame.so`. Gradle runs it automatically before the first build. That first build compiles MAME's shared emulator code and takes a while. MAME keeps its object files in `third_party/mame/build`, so later builds, including after `clean`, only relink. After changing the MAME source, build with `-Phyper64.rebuildCore`.
 
-Hyper 64's changes to MAME live in `patches/mame` and are applied to the submodule by the script: `0001` lets the Android build use MAME's ARM64 recompiler, and `0002` adds the internal resolution setting to the Hyper Neo Geo 64 renderer.
+Hyper 64's changes to MAME live in `patches/mame` and are applied to the submodule by the script: `0001` lets the Android build use MAME's ARM64 recompiler, `0002` adds the internal resolution setting to the Hyper Neo Geo 64 renderer and makes it compose frames in the background on several CPU cores, and `0003` speeds up the emulated CPUs and stops idle timers from interrupting them thousands of times per frame. The core is optimised with ThinLTO and a profile recorded from the games; [scripts/profile](scripts/profile/README.md) explains how to renew it and how to measure speed.
 
 For signed release builds create `keystore.properties` in the project root (gitignored):
 

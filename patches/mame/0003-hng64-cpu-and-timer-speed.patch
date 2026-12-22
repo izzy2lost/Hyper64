@@ -1,0 +1,544 @@
+diff --git a/src/devices/cpu/nec/nec.cpp b/src/devices/cpu/nec/nec.cpp
+index b9ba5b281ad874e30aaeee9acaf5529e81ee5e92..bc80f8c80da735d1a6024360e9d92d591b988aa4 100644
+--- a/src/devices/cpu/nec/nec.cpp
++++ b/src/devices/cpu/nec/nec.cpp
+@@ -254,10 +254,18 @@ void nec_common_device::do_prefetch()
+ 	}
+ }
+ 
++// equivalent to m_dr8, without the indirect call for the 16-bit bus types
++inline uint8_t nec_common_device::fetch_byte(offs_t address)
++{
++	if (m_chip_type == V33_TYPE)
++		return m_cache16.read_byte(v33_translate(address));
++	return m_dr8(address);
++}
++
+ uint8_t nec_common_device::fetch()
+ {
+ 	prefetch();
+-	return m_dr8((Sreg(PS)<<4) + m_ip++);
++	return fetch_byte((Sreg(PS)<<4) + m_ip++);
+ }
+ 
+ uint16_t nec_common_device::fetchword()
+@@ -277,7 +285,7 @@ static uint8_t parity_table[256];
+ uint8_t nec_common_device::fetchop()
+ {
+ 	prefetch();
+-	return m_dr8((Sreg(PS)<<4) + m_ip++);
++	return fetch_byte((Sreg(PS)<<4) + m_ip++);
+ }
+ 
+ 
+diff --git a/src/devices/cpu/nec/nec.h b/src/devices/cpu/nec/nec.h
+index 3e085c6110d2342556acb1ca111fb61700ae49fe..dbae5cdd9c295a02e0a3205e03c810d57893d762 100644
+--- a/src/devices/cpu/nec/nec.h
++++ b/src/devices/cpu/nec/nec.h
+@@ -146,6 +146,7 @@ private:
+ 	inline void prefetch();
+ 	void do_prefetch();
+ 	inline uint8_t fetch();
++	inline uint8_t fetch_byte(offs_t address);
+ 	inline uint16_t fetchword();
+ 	uint8_t fetchop();
+ 	void nec_interrupt(unsigned int_num, int source);
+diff --git a/src/devices/cpu/nec/v5x.cpp b/src/devices/cpu/nec/v5x.cpp
+index 59db8988165ed130e24f3e02e6ac5b829180eee3..1214ac515381f04bba3345e7fa6f51964f5c0dc2 100644
+--- a/src/devices/cpu/nec/v5x.cpp
++++ b/src/devices/cpu/nec/v5x.cpp
+@@ -164,16 +164,40 @@ void device_v5x_interface::brc_update()
+ 		const int divider = (m_BRC < 2) ? 2 : m_BRC;
+ 		const int period = (device().clock() / 2) / divider;
+ 
++		m_brc_hz = period;
++		m_brc_asleep = false;
+ 		m_brc_timer->adjust(attotime::from_hz(period), 0, attotime::from_hz(period));
+ 	}
+ }
+ 
++// restart the baud rate counter, in phase, before the SCU is accessed
++void device_v5x_interface::brc_wake()
++{
++	if (!m_brc_asleep)
++		return;
++	m_brc_asleep = false;
++	const attotime elapsed = device().machine().time() - m_brc_sleep_time;
++	const u64 ticks = elapsed.as_ticks(m_brc_hz);
++	m_scu->skip_clocks(ticks);
++	const attotime next = attotime::from_ticks(ticks + 1, m_brc_hz);
++	m_brc_timer->adjust((next > elapsed) ? (next - elapsed) : attotime::zero, 0, attotime::from_hz(m_brc_hz));
++}
++
+ TIMER_DEVICE_CALLBACK_MEMBER(device_v5x_interface::brc_timer_tick)
+ {
+ 	m_scu->write_txc(0);
+ 	m_scu->write_txc(1);
+ 	m_scu->write_rxc(0);
+ 	m_scu->write_rxc(1);
++
++	// Every tick makes the scheduler stop and restart all CPUs in the system, so don't
++	// keep ticking while nothing is being sent or received.
++	if (m_scu->clocks_idle())
++	{
++		m_brc_asleep = true;
++		m_brc_sleep_time = device().machine().time();
++		m_brc_timer->adjust(attotime::never, 0, attotime::never);
++	}
+ }
+ 
+ void device_v5x_interface::tclk_w(int state)
+@@ -214,6 +238,11 @@ void device_v5x_interface::interface_post_start()
+ 	device().save_item(NAME(m_TCKS));
+ 	device().save_item(NAME(m_BRC));
+ 	device().save_item(NAME(m_brc_enable));
++	device().save_item(NAME(m_brc_asleep));
++	device().save_item(NAME(m_brc_sleep_time));
++	device().save_item(NAME(m_brc_hz));
++
++	m_scu->set_clock_wake([this] () { brc_wake(); });
+ }
+ 
+ void device_v5x_interface::interface_post_load()
+@@ -285,6 +314,8 @@ device_v5x_interface::device_v5x_interface(const machine_config &mconfig, nec_co
+ 	, m_OPHA(0)
+ 	, m_TCKS(0)
+ 	, m_brc_enable(false)
++	, m_brc_asleep(false)
++	, m_brc_hz(1)
+ {
+ }
+ 
+@@ -686,6 +717,7 @@ void v53_device::SCTL_w(u8 data)
+ 	}
+ 	else
+ 	{
++		m_brc_asleep = false;
+ 		m_brc_timer->adjust(attotime::never, 0, attotime::never);
+ 	}
+ }
+diff --git a/src/devices/cpu/nec/v5x.h b/src/devices/cpu/nec/v5x.h
+index 6b2f183a8f1e63ea65ec87184c3bfe68484ff293..d64367198820dca9b749dbdcadc8625aaed3e886 100644
+--- a/src/devices/cpu/nec/v5x.h
++++ b/src/devices/cpu/nec/v5x.h
+@@ -106,6 +106,7 @@ protected:
+ 
+ 	void tcu_clock_update();
+ 	void brc_update();
++	void brc_wake();
+ 
+ 	TIMER_DEVICE_CALLBACK_MEMBER(brc_timer_tick);
+ 
+@@ -141,6 +142,9 @@ protected:
+ 	u8 m_BRC;
+ 
+ 	bool m_brc_enable;
++	bool m_brc_asleep;
++	u32 m_brc_hz;
++	attotime m_brc_sleep_time;
+ };
+ 
+ class v50_base_device : public nec_common_device, public device_v5x_interface
+diff --git a/src/devices/cpu/tlcs870/tlcs870.cpp b/src/devices/cpu/tlcs870/tlcs870.cpp
+index d29ae07b7b60a5bf86d91c0d6ee355692f84ad69..cf72e08920749b9ec8af6702a3d1948f3ecc0eff 100644
+--- a/src/devices/cpu/tlcs870/tlcs870.cpp
++++ b/src/devices/cpu/tlcs870/tlcs870.cpp
+@@ -953,6 +953,10 @@ void tlcs870_device::set_irq_line(int irqline, int state)
+ 
+ void tlcs870_device::check_interrupts()
+ {
++	// this runs before every instruction, so get the common case out of the way first
++	if (!(m_EIR & 1) || !(m_IL & 0xfff8))
++		return;
++
+ 	// priority 0-2 are non-maskable, and should have already been processed before we get here
+ 	for (int priority = 0; priority <= 15; priority++)
+ 	{
+diff --git a/src/devices/cpu/z80/kl5c80a12.cpp b/src/devices/cpu/z80/kl5c80a12.cpp
+index 702facf2ad25b457fb7d94fc4e82f77d98c95039..087fc65f7ef0d683681240183d220ee4d658536f 100644
+--- a/src/devices/cpu/z80/kl5c80a12.cpp
++++ b/src/devices/cpu/z80/kl5c80a12.cpp
+@@ -40,6 +40,7 @@ kl5c80a12_device::kl5c80a12_device(const machine_config &mconfig, const char *ta
+ 					address_map_constructor(FUNC(kl5c80a12_device::internal_ram), this),
+ 					address_map_constructor(FUNC(kl5c80a12_device::internal_io), this))
+ 	, m_kp69(*this, "kp69")
++	, m_timerb(*this, "timerb")
+ 	, m_porta_in_callback(*this, 0)
+ 	, m_porta_out_callback(*this)
+ 	, m_portb_in_callback(*this, 0)
+@@ -82,7 +83,7 @@ void kl5c80a12_device::internal_io(address_map &map)
+ 	map(0x34, 0x34).mirror(0xff00).rw(m_kp69, FUNC(kp69_device::isrl_r), FUNC(kp69_device::lerl_pgrl_w));
+ 	map(0x35, 0x35).mirror(0xff00).rw(m_kp69, FUNC(kp69_device::isrh_r), FUNC(kp69_device::lerh_pgrh_w));
+ 	map(0x36, 0x36).mirror(0xff00).rw(m_kp69, FUNC(kp69_device::imrl_r), FUNC(kp69_device::imrl_w));
+-	map(0x37, 0x37).mirror(0xff00).rw(m_kp69, FUNC(kp69_device::imrh_r), FUNC(kp69_device::ivr_imrh_w));
++	map(0x37, 0x37).mirror(0xff00).r(m_kp69, FUNC(kp69_device::imrh_r)).w(FUNC(kl5c80a12_device::ivr_imrh_w));
+ }
+ 
+ 
+@@ -112,6 +113,10 @@ void kl5c80a12_device::device_reset()
+ {
+ 	kc82_device::device_reset();
+ 
++	// all interrupts are masked after a reset
++	for (int i = 0; i < 3; i++)
++		m_timerb->set_strobe_ignored(i, true);
++
+ 	// Reset parallel port registers
+ 	std::fill(std::begin(m_porta_data), std::end(m_porta_data), 0x00);
+ 	std::fill(std::begin(m_porta_direction), std::end(m_porta_direction), 0x00);
+@@ -178,6 +183,25 @@ void kl5c80a12_device::device_config_complete()
+ //  KP65 PARALLEL PORT
+ //**************************************************************************
+ 
++//-------------------------------------------------
++//  ivr_imrh_w - write IVR or the upper half of the
++//  interrupt mask, which covers the KP63 channels
++//-------------------------------------------------
++
++void kl5c80a12_device::ivr_imrh_w(u8 data)
++{
++	const u8 old_mask = m_kp69->imrh_r();
++	const auto update = [this] (u8 mask) {
++		for (int i = 0; i < 3; i++)
++			m_timerb->set_strobe_ignored(i, BIT(mask, 5 + i));
++	};
++	if (~data & old_mask)
++		update(old_mask & data);    // catch up before an interrupt is unmasked
++	m_kp69->ivr_imrh_w(data);
++	update(m_kp69->imrh_r());
++}
++
++
+ //-------------------------------------------------
+ //  porta_r - read from parallel port A data or
+ //  direction register
+diff --git a/src/devices/cpu/z80/kl5c80a12.h b/src/devices/cpu/z80/kl5c80a12.h
+index 1a6340c60453e7df381e94d3466b3035a2ba50c8..e9b1beb43a85aff1ca23823cea05f346b0d0db50 100644
+--- a/src/devices/cpu/z80/kl5c80a12.h
++++ b/src/devices/cpu/z80/kl5c80a12.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include "kc82.h"
++#include "kp63.h"
+ #include "kp69.h"
+ 
+ 
+@@ -68,6 +69,7 @@ private:
+ 	void portb_w(offs_t offset, u8 data);
+ 	u8 portb_control_r();
+ 	void portb_control_w(u8 data);
++	void ivr_imrh_w(u8 data);
+ 
+ 	// internal helpers
+ 	void portb_update_output(unsigned n);
+@@ -78,6 +80,7 @@ private:
+ 
+ 	// subdevice finders
+ 	required_device<kp69_device> m_kp69;
++	required_device<kp63_3channel_device> m_timerb;
+ 
+ 	// callback objects
+ 	devcb_read8::array<2> m_porta_in_callback;
+diff --git a/src/devices/cpu/z80/kp63.cpp b/src/devices/cpu/z80/kp63.cpp
+index 2d8d693d11f2da35465cab40b8ff4812e9e96014..f0c2e4a06a7650eb3ce9760efa4dffdf98a723f1 100644
+--- a/src/devices/cpu/z80/kp63.cpp
++++ b/src/devices/cpu/z80/kp63.cpp
+@@ -74,6 +74,8 @@ kp63_device::kp63_device(const machine_config &mconfig, device_type type, const
+ 	, m_rw_seq(0)
+ 	, m_timer_started(0)
+ 	, m_gate_input(0xf)
++	, m_strobe_ignored(0)
++	, m_asleep(0)
+ {
+ }
+ 
+@@ -163,6 +165,9 @@ void kp63_device::device_start()
+ 	save_item(NAME(m_rw_seq));
+ 	save_item(NAME(m_timer_started));
+ 	save_item(NAME(m_gate_input));
++	save_item(NAME(m_strobe_ignored));
++	save_item(NAME(m_asleep));
++	save_item(NAME(m_sleep_time));
+ }
+ 
+ 
+@@ -192,6 +197,7 @@ void kp63_device::device_reset()
+ 	// Clear read/write sequence for all counters
+ 	m_rw_seq = 0;
+ 	m_timer_started = 0;
++	m_asleep = 0;
+ }
+ 
+ 
+@@ -202,6 +208,15 @@ void kp63_device::device_reset()
+ 
+ void kp63_device::timer_pulse(unsigned n)
+ {
++	// Free-running with nothing connected to the outputs: no need for further events until
++	// the CPU looks at the channel
++	if (BIT(m_strobe_ignored, n) && BIT(m_status[n], 2) && !BIT(m_status[n], 5) && (m_status[n] & 0x03) != 0x03
++			&& m_out_pulse_callback[n].isunset())
++	{
++		sleep(n);
++		return;
++	}
++
+ 	// Toggle pulse output
+ 	m_status[n] ^= 0x80;
+ 	m_out_pulse_callback[n](BIT(m_status[n], 7) != BIT(m_status[n], 4) ? 1 : 0);
+@@ -268,6 +283,80 @@ void kp63_device::timer_resume_count(unsigned n)
+ }
+ 
+ 
++//-------------------------------------------------
++//  sleep/wake - suspend the timer events of a
++//  free-running channel, and later put it in the
++//  state it would have reached with them
++//-------------------------------------------------
++
++void kp63_device::clocks_per_cycle(unsigned n, u32 &period, u32 &pulse) const
++{
++	const unsigned prescale = BIT(m_status[n], 1) ? 4 : BIT(m_status[n], 0) ? 16 : 256;
++	if (BIT(m_status[n], 3))
++	{
++		// PWM
++		period = prescale * ((m_cr[n] & 0x00ff) + 1);
++		pulse = prescale * ((m_cr[n] >> 8) + 1);
++	}
++	else
++	{
++		period = prescale * (u32(m_cr[n]) + 1);
++		pulse = period;
++	}
++}
++
++void kp63_device::sleep(unsigned n)
++{
++	// entered when a cycle has just ended, before OUTP toggles for the next one
++	m_asleep |= 1 << n;
++	m_sleep_time[n] = machine().time();
++	m_timer[n]->adjust(attotime::never);
++	m_pwm_timer[n]->adjust(attotime::never);
++}
++
++void kp63_device::wake(unsigned n)
++{
++	if (!BIT(m_asleep, n))
++		return;
++	m_asleep &= ~(1 << n);
++
++	u32 period, pulse;
++	clocks_per_cycle(n, period, pulse);
++	const u64 elapsed = attotime_to_clocks(machine().time() - m_sleep_time[n]);
++	const u64 cycles = elapsed / period;
++	const u32 position = elapsed % period;
++
++	if (pulse < period)
++	{
++		// OUTP goes active at the start of each cycle and inactive after the pulse width
++		if (position < pulse)
++		{
++			m_status[n] |= 0x80;
++			m_pwm_timer[n]->adjust(clocks_to_attotime(pulse - position));
++		}
++		else
++			m_status[n] &= 0x7f;
++	}
++	else if (!BIT(cycles, 0))
++	{
++		// OUTP toggles once per cycle, including the one that began when going to sleep
++		m_status[n] ^= 0x80;
++	}
++	m_timer[n]->adjust(clocks_to_attotime(period - position));
++}
++
++void kp63_device::set_strobe_ignored(unsigned n, bool ignored)
++{
++	if (ignored)
++		m_strobe_ignored |= 1 << n;
++	else
++	{
++		m_strobe_ignored &= ~(1 << n);
++		wake(n);
++	}
++}
++
++
+ //-------------------------------------------------
+ //  timer_get_count - obtain the instant count in
+ //  case of a readout or pause
+@@ -300,6 +389,7 @@ u8 kp63_device::read(offs_t offset)
+ {
+ 	const unsigned n = offset >> 1;
+ 	assert(n < c_num_counters);
++	wake(n);
+ 
+ 	if (BIT(offset, 0))
+ 	{
+@@ -337,6 +427,7 @@ void kp63_device::write(offs_t offset, u8 data)
+ {
+ 	const unsigned n = offset >> 1;
+ 	assert(n < c_num_counters);
++	wake(n);
+ 
+ 	if (BIT(offset, 0))
+ 	{
+@@ -418,6 +509,7 @@ void kp63_device::write_gate(unsigned n, bool state)
+ 
+ 	if (BIT(m_gate_input, n) != state)
+ 		return;
++	wake(n);
+ 
+ 	if (state)
+ 		m_gate_input |= 1 << n;
+diff --git a/src/devices/cpu/z80/kp63.h b/src/devices/cpu/z80/kp63.h
+index 7d58017b6fac57e727381a8edc2aea4536465655..d16d981f787ef28a9f5dbf33e5b9cc0d8706380c 100644
+--- a/src/devices/cpu/z80/kp63.h
++++ b/src/devices/cpu/z80/kp63.h
+@@ -27,6 +27,10 @@ public:
+ 	u8 read(offs_t offset);
+ 	void write(offs_t offset, u8 data);
+ 
++	// tell the device that the receiver of a strobe output currently ignores it, which lets
++	// free-running channels go without timer events
++	void set_strobe_ignored(unsigned n, bool ignored);
++
+ 	// input line interface
+ 	template <int N> void gate_w(int state) { write_gate(N, state); }
+ 
+@@ -52,6 +56,9 @@ private:
+ 	void timer_resume_count(unsigned n);
+ 	u16 timer_get_count(unsigned n) const;
+ 	void write_gate(unsigned n, bool state);
++	void clocks_per_cycle(unsigned n, u32 &period, u32 &pulse) const;
++	void sleep(unsigned n);
++	void wake(unsigned n);
+ 
+ 	// callback objects
+ 	devcb_write_line::array<4> m_out_pulse_callback;
+@@ -74,6 +81,9 @@ private:
+ 	u8 m_rw_seq;
+ 	u8 m_timer_started;
+ 	u8 m_gate_input;
++	u8 m_strobe_ignored;
++	u8 m_asleep;
++	attotime m_sleep_time[4];
+ };
+ 
+ class kp63_3channel_device : public kp63_device
+diff --git a/src/devices/machine/i8251.cpp b/src/devices/machine/i8251.cpp
+index 588debd4408c8ad1605c7151619e6c18bc214619..aafdf00e6b8c0f8f874d742d99af97e399a71cc6 100644
+--- a/src/devices/machine/i8251.cpp
++++ b/src/devices/machine/i8251.cpp
+@@ -748,6 +748,7 @@ void i8251_device::sync2_w(uint8_t data)
+ 
+ void i8251_device::control_w(uint8_t data)
+ {
++	clock_wake();
+ 	if (m_flags == I8251_NEXT_SYNC1)
+ 		sync1_w(data);
+ 	else if (m_flags == I8251_NEXT_SYNC2)
+@@ -784,6 +785,7 @@ uint8_t i8251_device::status_r()
+ 
+ void i8251_device::data_w(uint8_t data)
+ {
++	clock_wake();
+ 	m_tx_data = data;
+ 
+ 	LOG("data_w %02x\n", data);
+@@ -869,6 +871,7 @@ void i8251_device::write(offs_t offset, uint8_t data)
+ 
+ void i8251_device::write_rxd(int state)
+ {
++	clock_wake();
+ 	m_rxd = state ? 1 : 0;
+ 	LOGBITS("8251: Presented a %d\n", m_rxd);
+ 	//device_serial_interface::rx_w(m_rxd);
+@@ -876,6 +879,8 @@ void i8251_device::write_rxd(int state)
+ 
+ void i8251_device::write_cts(int state)
+ {
++	if (started())
++		clock_wake();
+ 	m_cts = state ? 1 : 0;
+ 
+ 	if (started())
+@@ -891,6 +896,29 @@ void i8251_device::write_dsr(int state)
+ 	m_dsr = !state;
+ }
+ 
++/*-------------------------------------------------
++    clocks_idle - true if rising/falling edges on
++    TxC and RxC currently have no effect
++-------------------------------------------------*/
++
++bool i8251_device::clocks_idle() const
++{
++	const bool tx_pending = !(m_status & I8251_STATUS_TX_READY) && (is_tx_enabled() || m_delayed_tx_en);
++	const bool tx_sync = m_sync_byte_count > 0 && is_tx_enabled();
++	if (!is_transmit_register_empty() || !(m_status & I8251_STATUS_TX_EMPTY) || tx_pending || tx_sync)
++		return false;
++
++	// receiver off, or waiting for a start bit on an idle line
++	return !BIT(m_command, 2) || (m_sync_byte_count == 0 && !is_receive_register_synchronized() && m_rxd);
++}
++
++void i8251_device::skip_clocks(u64 count)
++{
++	if (m_br_factor > 0 && m_txc_count < m_br_factor)
++		m_txc_count = (m_txc_count + count) % m_br_factor;
++}
++
++
+ void i8251_device::write_rxc(int state)
+ {
+ 	state = state ? 1 : 0;
+@@ -991,7 +1019,7 @@ void v5x_scu_device::write(offs_t offset, uint8_t data)
+ 	{
+ 	case 0: data_w(data); break;
+ 	case 1: control_w(data); break;
+-	case 2: mode_w(data); break;
++	case 2: clock_wake(); mode_w(data); break;
+ 	case 3: simk_w(data); break;
+ 	}
+ }
+diff --git a/src/devices/machine/i8251.h b/src/devices/machine/i8251.h
+index f0da62ed694f450c45fa6a3a4f743b94e051cc9b..a0c70ef1a0da2cf4a1a9c58f46e3db10aea7de7a 100644
+--- a/src/devices/machine/i8251.h
++++ b/src/devices/machine/i8251.h
+@@ -15,6 +15,8 @@
+ 
+ #include "diserial.h"
+ 
++#include <functional>
++
+ class i8251_device : public device_t, public device_serial_interface
+ {
+ public:
+@@ -45,6 +47,14 @@ public:
+ 	void write_rxc(int state);
+ 	void write_syn(int state);
+ 
++	// For owners that generate the bit clocks with a timer: while clocks_idle() is true further
++	// clock pulses change nothing but the baud divider phase, so the timer can be stopped.
++	// The wake callback is invoked before any access that may need the clocks again, and
++	// skip_clocks() then accounts for the pulses that were left out.
++	bool clocks_idle() const;
++	void skip_clocks(u64 count);
++	void set_clock_wake(std::function<void ()> &&cb) { m_clock_wake = std::move(cb); }
++
+ 	int txrdy_r();
+ 	int rxrdy_r();
+ 
+@@ -92,7 +102,10 @@ protected:
+ 		I8251_NEXT_SYNC2,
+ 	};
+ 
++	void clock_wake() { if (m_clock_wake) m_clock_wake(); }
++
+ private:
++	std::function<void ()> m_clock_wake;
+ 	devcb_write_line m_txd_handler;
+ 	devcb_write_line m_dtr_handler;
+ 	devcb_write_line m_rts_handler;

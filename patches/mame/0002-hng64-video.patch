@@ -1,0 +1,1803 @@
+diff --git a/src/mame/snk/hng64.h b/src/mame/snk/hng64.h
+index d231c297f5c0554dce1873c20cd082c86e3f7157..8423359ecda5229c220fe58361b8e5e5853f8cae 100644
+--- a/src/mame/snk/hng64.h
++++ b/src/mame/snk/hng64.h
+@@ -18,6 +18,8 @@
+ #include "screen.h"
+ #include "tilemap.h"
+ 
++#include <atomic>
++
+ /////////////////
+ /// 3d Engine ///
+ /////////////////
+@@ -110,13 +112,25 @@ public:
+ 	hng64_state &state() { return m_state; }
+ 	float *depthBuffer3d() { return m_depthBuffer3d.get(); }
+ 	u16 *colorBuffer3d() { return m_colorBuffer3d.get(); }
++	void swap_color_buffers() { std::swap(m_colorBuffer3d, m_colorBuffer3dAlt); }
++
++	// Internal resolution: the 3D buffers are (512 * scale) square.
++	// set_scale() reallocates them; call it only while the renderer is idle.
++	void set_scale(float scale);
++	float scale() const { return m_scale; }
++	int width() const { return m_width; }
++	int height() const { return m_height; }
+ 
+ private:
+ 	hng64_state &m_state;
++	float m_scale = 0.0f;
++	int m_width = 0;
++	int m_height = 0;
+ 
+ 	// (Temporarily class members - someday they will live in the memory map)
+ 	std::unique_ptr<float[]> m_depthBuffer3d;
+ 	std::unique_ptr<u16[]> m_colorBuffer3d;
++	std::unique_ptr<u16[]> m_colorBuffer3dAlt;
+ };
+ 
+ 
+@@ -457,6 +471,73 @@ private:
+ 	TIMER_CALLBACK_MEMBER(comhack_callback);
+ 	template <u8 Which, u8 Size> TILE_GET_INFO_MEMBER(get_tile_info);
+ 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
++
++	// Frames are composed in the background, in bands of rows spread over the CPU cores.
++	// The drawing code only reads this copy of the video state, never the live registers.
++	struct frame_state
++	{
++		u16 tileregs(int tm) const { return (videoregs[0x02 + BIT(tm, 1)] >> (BIT(tm, 0) ? 0 : 16)) & 0x0000ffff; }
++		u16 scrollbase(int tm) const { return (videoregs[0x04 + BIT(tm, 1)] >> (BIT(tm, 0) ? 0 : 16)) & 0x00003fff; }
++
++		u32 videoregs[0x38 / 4];
++		u32 tcram[0x60 / 4];
++		u32 spriteregs[0x14 / 4];
++		u32 spriteram[0xc000 / 4];
++		std::vector<u32> scroll;        // videoram from 0x40000
++		pen_t pens[0x1000];
++		pen_t pens_fade0[0x1000];
++		pen_t pens_fade1[0x1000];
++		std::vector<pen_t> pens_3d;
++		pen_t background;
++		const u16 *color3d;
++	};
++	struct compose_tilemap
++	{
++		const bitmap_ind16 *pixmap;
++		const bitmap_ind8 *flagsmap;
++	};
++	struct compose_band
++	{
++		hng64_state *state;
++		rectangle clip;
++	};
++	bool prepare_layers();
++	void snapshot_frame();
++	void compose_rows(bitmap_rgb32 &bitmap, const rectangle &cliprect);
++	void draw_layers(bitmap_rgb32 &bitmap, const rectangle &cliprect);
++	void draw_layer_row(bitmap_rgb32 &bitmap, const rectangle &cliprect, int y, int first, int last, u8 sprites);
++	void finish_compose();
++	void compose_exit();
++	static void *compose_start_callback(void *param, int threadid);
++	static void *compose_band_callback(void *param, int threadid);
++	frame_state m_frame;
++	compose_tilemap m_compose_tilemap[4] = { };
++	osd_work_queue *m_compose_queue = nullptr;
++	std::unique_ptr<compose_band[]> m_compose_bands;
++	bitmap_rgb32 *m_compose_bitmap = nullptr;
++	rectangle m_compose_clip;
++	std::atomic<int> m_compose_left = 0;
++	bool m_compose_busy = false;
++	bool m_compose_deliver = false;
++	bool m_compose_layers = false;
++
++
++	// High internal resolution output (see hng64_v.cpp)
++	void hires_update_scale();
++	void hires_copy_rows(bitmap_rgb32 &dst, const bitmap_rgb32 &src, const rectangle &cliprect);
++	void hires_prepare();
++	void hires_compose(const bitmap_rgb32 &bitmap, const rectangle &cliprect);
++	int m_hires_sample[512];
++	float m_hires_sample_scale = 0.0f;
++	bitmap_rgb32 m_hires_under;
++	bitmap_rgb32 m_hires_mid;
++	std::vector<u32> m_hires_frame;
++	std::vector<int> m_hires_xmap;
++	int m_hires_width = 0;
++	int m_hires_height = 0;
++	bool m_hires_3d = false;
++	int m_hires_xscroll = 0;
++	u16 m_hires_palbase = 0;
+ 	void screen_vblank(int state);
+ 	TIMER_DEVICE_CALLBACK_MEMBER(hng64_irq);
+ 	void do_dma(address_space &space);
+@@ -469,22 +550,24 @@ private:
+ 
+ 	int get_blend_mode(int tm);
+ 
+-	void draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int tm, int flags, int line);
++	tilemap_t *active_tilemap(int tm);
++	void draw_tilemap(bitmap_rgb32 &bitmap, const rectangle &cliprect, const compose_tilemap &tilemap, int tm, int line);
+ 
+ 	void tilemap_draw_roz_core_line(
+-			screen_device &screen, bitmap_rgb32 &destbitmap, const rectangle &cliprect, tilemap_t *tmap,
+-			int wraparound, u8 drawformat, u8 alpha, u8 mosaic, u8 tm, int splitside);
++			bitmap_rgb32 &destbitmap, const rectangle &cliprect, const compose_tilemap &tmap,
++			int wraparound, u8 drawformat, u8 mosaic, u8 tm, int splitside);
+ 
+ 	TIMER_CALLBACK_MEMBER(_3dfifo_processed);
+ 	void clear3d();
+ 	bool command3d(const u16* packet);
+ 
+-	void mixsprites_test(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, u16 priority, int y);
++	u8 sprite_priorities(const rectangle &cliprect, int y);
++	void mixsprites_test(bitmap_rgb32 &bitmap, const rectangle &cliprect, u16 priority, int y);
+ 
+ 	void get_tile_details(bool chain, u16 spritenum, u8 xtile, u8 ytile, u8 xsize, u8 ysize, bool xflip, bool yflip, u32 &tileno, u16 &pal, u8 &gfxregion);
+-	void draw_sprites_buffer(screen_device &screen, const rectangle &cliprect);
++	void draw_sprites_buffer(const rectangle &cliprect);
+ 	void draw_sprite_line(
+-			screen_device &screen, const rectangle &cliprect,
++			const rectangle &cliprect,
+ 			s32 curyy, s16 cury, s16 xpos, int chainx, s32 dx, s32 dy, int ytileblock, int chaini, int currentsprite, int chainy,
+ 			int xflip, int yflip, u16 zval, bool zsort, bool blend, u16 group, bool checkerboard, u8 mosaic);
+ 
+diff --git a/src/mame/snk/hng64_3d.ipp b/src/mame/snk/hng64_3d.ipp
+index 0d6a61a95416f42d702498d09addccc87d69d0ca..2fd13932f3ae20b5444c944729e779cf5ce96f41 100644
+--- a/src/mame/snk/hng64_3d.ipp
++++ b/src/mame/snk/hng64_3d.ipp
+@@ -10,10 +10,26 @@ hng64_poly_renderer::hng64_poly_renderer(hng64_state& state)
+ 	: poly_manager<float, hng64_poly_data, 7>(state.machine())
+ 	, m_state(state)
+ {
+-	const s32 bufferSize = 512 * 512;
++	set_scale(1.0f);
++}
++
++void hng64_poly_renderer::set_scale(float scale)
++{
++	if (scale < 1.0f)
++		scale = 1.0f;
++	if (scale > 4.0f)
++		scale = 4.0f;
++	if (scale == m_scale)
++		return;
++
++	m_scale = scale;
++	m_width = m_height = int(512.0f * scale + 0.5f);
++	const s32 bufferSize = m_width * m_height;
+ 	m_depthBuffer3d = std::make_unique<float[]>(bufferSize);
+ 	m_colorBuffer3d = std::make_unique<u16[]>(bufferSize);
+-
++	m_colorBuffer3dAlt = std::make_unique<u16[]>(bufferSize);
++	std::fill_n(m_depthBuffer3d.get(), bufferSize, 100.0f);
++	std::fill_n(m_colorBuffer3d.get(), bufferSize, 0);
+ }
+ 
+ 
+@@ -74,6 +90,10 @@ void hng64_state::dl_upload_w(u32 data)
+ 	// This is written after the game uploads 16 packets, each 16 words long
+ 	// We're assuming it to be a 'send to 3d hardware' trigger.
+ 	// This can be called multiple times per frame (at least 2, as long as it gets the expected interrupt / status flags)
++	// if the last frame wasn't cleared, this adds to the image that is being composed
++	if (m_compose_busy && m_frame.color3d == m_poly_renderer->colorBuffer3d())
++		finish_compose();
++
+ 	auto profile = g_profiler.start(PROFILER_USER1);
+ 	for (int packetStart = 0; packetStart < 0x100; packetStart += 16)
+ 	{
+@@ -930,13 +950,16 @@ void hng64_state::recoverPolygonBlock(const u16* packet, int& numPolys)
+ 						ndCoords[3] = currentPoly.vert[m].clipCoords[3];
+ 
+ 						// Final pixel values are garnered here :
++						// The 3D buffer is 512 pixels square at native resolution, larger when upscaling
++						const float bufferWidth = float(m_poly_renderer->width());
++						const float bufferHeight = float(m_poly_renderer->height());
+ 						float windowCoords[4];  // Mapped ndCoordinates to screen space
+-						windowCoords[0] = (ndCoords[0]+1.0f) * (512.0f / 2.0f) + 0.0f;
+-						windowCoords[1] = (ndCoords[1]+1.0f) * (512.0f / 2.0f) + 0.0f;
++						windowCoords[0] = (ndCoords[0]+1.0f) * (bufferWidth / 2.0f) + 0.0f;
++						windowCoords[1] = (ndCoords[1]+1.0f) * (bufferHeight / 2.0f) + 0.0f;
+ 						windowCoords[2] = (ndCoords[2]+1.0f) * 0.5f;
+ 
+ 						// Flip Y
+-						windowCoords[1] = 512.0f - windowCoords[1];
++						windowCoords[1] = bufferHeight - windowCoords[1];
+ 
+ 						// Store the points in a list for later use...
+ 						currentPoly.vert[m].clipCoords[0] = windowCoords[0];
+@@ -1048,19 +1071,23 @@ bool hng64_state::command3d(const u16* packet)
+ 			m_poly_renderer->drawShaded(&m_polys[i]);
+ 		}
+ 	}
+-	m_poly_renderer->wait();
++	// the polygons are drawn in the background; clear3d and screen_update wait for them
+ 	return true;
+ }
+ 
+ void hng64_state::clear3d()
+ {
++	m_poly_renderer->wait();
++
++	// leave the finished image to the composition that is still reading it
++	if (m_compose_busy)
++		m_poly_renderer->swap_color_buffers();
++
+ 	// Reset the buffers...
+ 	//const rectangle& visarea = m_screen->visible_area();
+-	for (int i = 0; i < 512*512; i++)
+-	{
+-		m_poly_renderer->depthBuffer3d()[i] = 100.0f;
+-		m_poly_renderer->colorBuffer3d()[i] = 0;
+-	}
++	const int bufferSize = m_poly_renderer->width() * m_poly_renderer->height();
++	std::fill_n(m_poly_renderer->depthBuffer3d(), bufferSize, 100.0f);
++	std::fill_n(m_poly_renderer->colorBuffer3d(), bufferSize, 0);
+ 
+ 	m_paletteState3d = 0;
+ 
+@@ -1316,7 +1343,7 @@ void hng64_state::normalize(float* x)
+ 
+ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t& extent, const hng64_poly_data& renderData, int threadid)
+ {
+-	if ((scanline > 511) | (scanline < 0))
++	if ((scanline >= m_height) | (scanline < 0))
+ 		return;
+ 
+ 	// Pull the parameters out of the extent structure
+@@ -1333,15 +1360,16 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t&
+ 	const float dt = extent.param[6].dpdx;
+ 
+ 	// Pointers to the pixel buffers
+-	u16* colorBuffer = &m_colorBuffer3d[(scanline * 512)];
+-	float* depthBuffer = &m_depthBuffer3d[(scanline * 512)];
++	u16* colorBuffer = &m_colorBuffer3d[(scanline * m_width)];
++	float* depthBuffer = &m_depthBuffer3d[(scanline * m_width)];
+ 
+ 	const u8 *textureOffset = &m_state.m_texturerom[renderData.texIndex * 1024 * 1024];
+ 
+ 	// Step over each pixel in the horizontal span
+ 	for (int x = extent.startx; x < extent.stopx; x++)
+ 	{
+-		if (z < depthBuffer[x & 511])
++		const int xi = (x >= m_width) ? x - m_width : x;
++		if (z < depthBuffer[xi])
+ 		{
+ 			// Multiply back through by w for everything that was interpolated perspective-correctly
+ 			const float sCorrect = s / w;
+@@ -1402,8 +1430,8 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t&
+ 					if (renderData.blend)
+ 						color |= 0x800;
+ 
+-					colorBuffer[x & 511] = color;
+-					depthBuffer[x & 511] = z;
++					colorBuffer[xi] = color;
++					depthBuffer[xi] = z;
+ 				}
+ 			}
+ 		}
+@@ -1418,7 +1446,7 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t&
+ 
+ void hng64_poly_renderer::render_flat_scanline(s32 scanline, const extent_t& extent, const hng64_poly_data& renderData, int threadid)
+ {
+-	if ((scanline > 511) | (scanline < 0))
++	if ((scanline >= m_height) | (scanline < 0))
+ 		return;
+ 
+ 	// Pull the parameters out of the extent structure
+@@ -1426,16 +1454,17 @@ void hng64_poly_renderer::render_flat_scanline(s32 scanline, const extent_t& ext
+ 	const float dz = extent.param[0].dpdx;
+ 
+ 	// Pointers to the pixel buffers
+-	float* depthBuffer = &m_depthBuffer3d[(scanline * 512)];
+-	u16* colorBuffer = &m_colorBuffer3d[(scanline * 512)];
++	float* depthBuffer = &m_depthBuffer3d[(scanline * m_width)];
++	u16* colorBuffer = &m_colorBuffer3d[(scanline * m_width)];
+ 
+ 	// Step over each pixel in the horizontal span
+ 	for (int x = extent.startx; x < extent.stopx; x++)
+ 	{
+-		if (z < depthBuffer[x & 511])
++		const int xi = (x >= m_width) ? x - m_width : x;
++		if (z < depthBuffer[xi])
+ 		{
+-			colorBuffer[x & 511] = renderData.palOffset + renderData.colorIndex;
+-			depthBuffer[x & 511] = z;
++			colorBuffer[xi] = renderData.palOffset + renderData.colorIndex;
++			depthBuffer[xi] = z;
+ 		}
+ 
+ 		z += dz;
+@@ -1462,7 +1491,7 @@ void hng64_poly_renderer::drawShaded(polygon *p)
+ 	renderData = rOptions;
+ 
+ 	rectangle visibleArea;
+-	visibleArea.set(0, 512, 0, 512);
++	visibleArea.set(0, m_width, 0, m_height);
+ 
+ 	if (p->flatShade)
+ 	{
+diff --git a/src/mame/snk/hng64_sprite.ipp b/src/mame/snk/hng64_sprite.ipp
+index 377aa7e749cca98bbdc4fbc7c40277a19fd7fbee..af39820d8a90ae7ce8e53c7264b91ca8133c0efd 100644
+--- a/src/mame/snk/hng64_sprite.ipp
++++ b/src/mame/snk/hng64_sprite.ipp
+@@ -218,10 +218,10 @@ inline void hng64_state::get_tile_details(bool chain, u16 spritenum, u8 xtile, u
+ 
+ 	if (!chain)
+ 	{
+-		tileno = (m_spriteram[(spritenum * 8) + 4] & 0x0007ffff);
+-		pal = (m_spriteram[(spritenum * 8) + 3] & 0x00ff0000) >> 16;
++		tileno = (m_frame.spriteram[(spritenum * 8) + 4] & 0x0007ffff);
++		pal = (m_frame.spriteram[(spritenum * 8) + 3] & 0x00ff0000) >> 16;
+ 
+-		if (BIT(m_spriteregs[0], 23)) //bpp switch
++		if (BIT(m_frame.spriteregs[0], 23)) //bpp switch
+ 		{
+ 			gfxregion = 4;
+ 		}
+@@ -236,9 +236,9 @@ inline void hng64_state::get_tile_details(bool chain, u16 spritenum, u8 xtile, u
+ 	}
+ 	else
+ 	{
+-		tileno = (m_spriteram[((spritenum + offset) * 8) + 4] & 0x0007ffff);
+-		pal = (m_spriteram[((spritenum + offset) * 8) + 3] & 0x00ff0000) >> 16;
+-		if (BIT(m_spriteregs[0], 23)) //bpp switch
++		tileno = (m_frame.spriteram[((spritenum + offset) * 8) + 4] & 0x0007ffff);
++		pal = (m_frame.spriteram[((spritenum + offset) * 8) + 3] & 0x00ff0000) >> 16;
++		if (BIT(m_frame.spriteregs[0], 23)) //bpp switch
+ 		{
+ 			gfxregion = 4;
+ 		}
+@@ -251,19 +251,19 @@ inline void hng64_state::get_tile_details(bool chain, u16 spritenum, u8 xtile, u
+ 	}
+ }
+ 
+-void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cliprect)
++void hng64_state::draw_sprites_buffer(const rectangle& cliprect)
+ {
+ 	m_sprite_bitmap.fill(0x0000, cliprect);
+ 
+ 	// global offsets in sprite regs
+-	const int spriteoffsx = (m_spriteregs[1] >> 0) & 0xffff;
+-	const int spriteoffsy = (m_spriteregs[1] >> 16) & 0xffff;
++	const int spriteoffsx = (m_frame.spriteregs[1] >> 0) & 0xffff;
++	const int spriteoffsy = (m_frame.spriteregs[1] >> 16) & 0xffff;
+ 
+ 	// This flips between ingame and other screens for roadedge, where the sprites which are filtered definitely needs to change and the game explicitly swaps the values in the sprite list at the same time.
+-	// m_spriteregs[2] could also play a part as it also flips between 0x00000000 and 0x000fffff at the same time
++	// m_frame.spriteregs[2] could also play a part as it also flips between 0x00000000 and 0x000fffff at the same time
+ 	// Samsho games also set the upper 3 bits which could be related, samsho games still have some unwanted sprites (but also use the other 'sprite clear' mechanism)
+ 	// Could also be draw order related, check if it inverts the z value?
+-	const bool zsort = BIT(~m_spriteregs[0], 24);
++	const bool zsort = BIT(~m_frame.spriteregs[0], 24);
+ 
+ 	if (zsort)
+ 		m_sprite_zbuffer.fill(0x0000, cliprect);
+@@ -275,10 +275,10 @@ void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cl
+ 
+ 	while (currentsprite < ((0xc000 / 4) / 8))
+ 	{
+-		const u16 zval = (m_spriteram[(currentsprite * 8) + 2] & 0x07ff0000) >> 16;
++		const u16 zval = (m_frame.spriteram[(currentsprite * 8) + 2] & 0x07ff0000) >> 16;
+ 
+-		s16 ypos = (m_spriteram[(currentsprite * 8) + 0] & 0xffff0000) >> 16;
+-		s16 xpos = (m_spriteram[(currentsprite * 8) + 0] & 0x0000ffff) >> 0;
++		s16 ypos = (m_frame.spriteram[(currentsprite * 8) + 0] & 0xffff0000) >> 16;
++		s16 xpos = (m_frame.spriteram[(currentsprite * 8) + 0] & 0x0000ffff) >> 0;
+ 
+ 		// should the offsets also be sign extended?
+ 		xpos += (spriteoffsx);
+@@ -288,17 +288,17 @@ void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cl
+ 		xpos = util::sext(xpos, 10);
+ 		ypos = util::sext(ypos, 10);
+ 
+-		const bool blend = (m_spriteram[(currentsprite * 8) + 4] & 0x00800000);
+-		const u16 group = (m_spriteram[(currentsprite * 8) + 4] & 0x00700000) >> 8;
+-		const bool checkerboard = (m_spriteram[(currentsprite * 8) + 4] & 0x04000000);
+-		const u8 mosaic = (m_spriteram[(currentsprite * 8) + 4] & 0xf0000000) >> 28;
++		const bool blend = (m_frame.spriteram[(currentsprite * 8) + 4] & 0x00800000);
++		const u16 group = (m_frame.spriteram[(currentsprite * 8) + 4] & 0x00700000) >> 8;
++		const bool checkerboard = (m_frame.spriteram[(currentsprite * 8) + 4] & 0x04000000);
++		const u8 mosaic = (m_frame.spriteram[(currentsprite * 8) + 4] & 0xf0000000) >> 28;
+ 
+-		const int yflip = (m_spriteram[(currentsprite * 8) + 4] & 0x01000000) >> 24;
+-		const int xflip = (m_spriteram[(currentsprite * 8) + 4] & 0x02000000) >> 25;
++		const int yflip = (m_frame.spriteram[(currentsprite * 8) + 4] & 0x01000000) >> 24;
++		const int xflip = (m_frame.spriteram[(currentsprite * 8) + 4] & 0x02000000) >> 25;
+ 
+-		const int chainy = (m_spriteram[(currentsprite * 8) + 2] & 0x0000000f);
+-		const int chainx = (m_spriteram[(currentsprite * 8) + 2] & 0x000000f0) >> 4;
+-		const int chaini = (m_spriteram[(currentsprite * 8) + 2] & 0x00000100);
++		const int chainy = (m_frame.spriteram[(currentsprite * 8) + 2] & 0x0000000f);
++		const int chainx = (m_frame.spriteram[(currentsprite * 8) + 2] & 0x000000f0) >> 4;
++		const int chaini = (m_frame.spriteram[(currentsprite * 8) + 2] & 0x00000100);
+ 
+ 		if (!chaini)
+ 		{
+@@ -309,11 +309,11 @@ void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cl
+ 			nextsprite = currentsprite + ((chainx + 1) * (chainy + 1));
+ 		}
+ 
+-		const u32 zoomy = (m_spriteram[(currentsprite * 8) + 1] & 0xffff0000) >> 16;
+-		const u32 zoomx = (m_spriteram[(currentsprite * 8) + 1] & 0x0000ffff) >> 0;
++		const u32 zoomy = (m_frame.spriteram[(currentsprite * 8) + 1] & 0xffff0000) >> 16;
++		const u32 zoomx = (m_frame.spriteram[(currentsprite * 8) + 1] & 0x0000ffff) >> 0;
+ 
+ 		/* Calculate the zoom */
+-		const u8 zoom_shift = BIT(m_spriteregs[0], 27) ? 4 : 8;
++		const u8 zoom_shift = BIT(m_frame.spriteregs[0], 27) ? 4 : 8;
+ 
+ 		/* Sprites after 'Fair and Square' have a zoom of 0 in sams64 for one frame, they shouldn't be seen? */
+ 		if (!zoomx || !zoomy)
+@@ -372,7 +372,7 @@ void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cl
+ 				const int used_ysource_pos = full_srcpix_y2 >> 16;
+ 				const int ytilebbb = used_ysource_pos / 0x10;
+ 				const int use_tile_line = used_ysource_pos & 0xf;
+-				draw_sprite_line(screen, cliprect, use_tile_line, ypos, xpos, chainx, dx, dy, ytilebbb, chaini, currentsprite, chainy, xflip, yflip, zval, zsort, blend, group, checkerboard, mosaic);
++				draw_sprite_line(cliprect, use_tile_line, ypos, xpos, chainx, dx, dy, ytilebbb, chaini, currentsprite, chainy, xflip, yflip, zval, zsort, blend, group, checkerboard, mosaic);
+ 			}
+ 			ypos++;
+ 		}
+@@ -382,7 +382,7 @@ void hng64_state::draw_sprites_buffer(screen_device& screen, const rectangle& cl
+ }
+ 
+ 
+-inline void hng64_state::draw_sprite_line(screen_device& screen, const rectangle& cliprect, s32 curyy, s16 ypos, s16 xpos, int chainx, s32 dx, s32 dy, int ytileblock, int chaini, int currentsprite, int chainy, int xflip, int yflip, u16 zval, bool zsort, bool blend, u16 group, bool checkerboard, u8 mosaic)
++inline void hng64_state::draw_sprite_line(const rectangle& cliprect, s32 curyy, s16 ypos, s16 xpos, int chainx, s32 dx, s32 dy, int ytileblock, int chaini, int currentsprite, int chainy, int xflip, int yflip, u16 zval, bool zsort, bool blend, u16 group, bool checkerboard, u8 mosaic)
+ {
+ 	u32 srcpix_x = 0;
+ 	u16 srcpix = 0;
+diff --git a/src/mame/snk/hng64_v.cpp b/src/mame/snk/hng64_v.cpp
+index 89a1124225cd28e78562e86ae416ee2ba02d7a3c..08246b7f2d86c277515cbc85181f3446c5bb4b42 100644
+--- a/src/mame/snk/hng64_v.cpp
++++ b/src/mame/snk/hng64_v.cpp
+@@ -4,6 +4,9 @@
+ #include "hng64.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <vector>
+ 
+ #define LOG_3D           (1 << 1)
+ #define LOG_FRAMEBUFFER  (1 << 2)
+@@ -19,6 +22,18 @@
+ #define LOGDISPLAYLIST(...)  LOGMASKED(LOG_DISPLAY_LIST, __VA_ARGS__)
+ #define LOGTEXTURE(...)      LOGMASKED(LOG_TEXTURE, __VA_ARGS__)
+ 
++#ifdef __LIBRETRO__
++// Shared with the libretro front end (libretro.cpp): the requested internal
++// resolution, and the high resolution frame to present instead of the screen.
++extern float hng64_hires_request;
++extern const u32 *hng64_hires_frame;
++extern int hng64_hires_width;
++extern int hng64_hires_height;
++extern int hng64_hires_pitch;
++extern bool hng64_hires_ready;
++extern void (*hng64_frame_callback)(const void *data, unsigned width, unsigned height, size_t pitch);
++#endif
++
+ /*
+     final mix can clearly only process 2 possibilities for any screen pixel; a 'top' and 'bottom' pixel option
+     one of those can be blended.
+@@ -123,19 +138,152 @@ void hng64_state::videoram_w(offs_t offset, u32 data, u32 mem_mask)
+     and zoom
+ -------------------------------------------------*/
+ 
+-#define HNG64_ROZ_PLOT_PIXEL(INPUT_VAL) \
+-do { \
+-	if (drawformat == 1) \
+-		*dest = clut[INPUT_VAL]; \
+-	else if (drawformat == 2) \
+-		*dest = add_blend_r32(*dest, clut[INPUT_VAL]); \
+-	else if (drawformat == 3) \
+-		*dest = alpha_blend_r32(*dest, clut[INPUT_VAL], alpha); \
+-} while (0)
++namespace {
++
++// how a source colour is combined with the pixel already in the bitmap
++struct mix_copy  { static u32 mix(u32 dst, u32 src) { return src; } };
++struct mix_add   { static u32 mix(u32 dst, u32 src) { return add_blend_r32(dst, src); } };
++struct mix_alpha { static u32 mix(u32 dst, u32 src) { return alpha_blend_r32(dst, src, 0x80); } };
++
++constexpr u8 TILE_OPAQUE_MASK = 0x1f;
++constexpr u8 TILE_OPAQUE = 0x10;
++
++// draw 'count' horizontally adjacent, unscaled tilemap pixels
++template <class Mix>
++inline void draw_run(u32 *dest, const u16 *src, const u8 *flags, const pen_t *clut, int count)
++{
++	constexpr u64 mask8 = 0x0101010101010101ULL * TILE_OPAQUE_MASK;
++	constexpr u64 opaque8 = 0x0101010101010101ULL * TILE_OPAQUE;
++	int x = 0;
++	for ( ; x + 8 <= count; x += 8)
++	{
++		u64 f;
++		std::memcpy(&f, flags + x, sizeof(f));
++		f &= mask8;
++		if (f == 0)
++			continue; // all transparent
++		if (f == opaque8)
++		{
++			for (int k = 0; k < 8; k++)
++				dest[x + k] = Mix::mix(dest[x + k], clut[src[x + k]]);
++		}
++		else
++		{
++			for (int k = 0; k < 8; k++)
++				if ((flags[x + k] & TILE_OPAQUE_MASK) == TILE_OPAQUE)
++					dest[x + k] = Mix::mix(dest[x + k], clut[src[x + k]]);
++		}
++	}
++	for ( ; x < count; x++)
++		if ((flags[x] & TILE_OPAQUE_MASK) == TILE_OPAQUE)
++			dest[x] = Mix::mix(dest[x], clut[src[x]]);
++}
++
++// draw one screen row of a tilemap; Rotated is false when the source row is constant
++template <class Mix, bool Rotated, bool Wrap>
++void draw_roz_row(u32 *dest, const bitmap_ind16 &srcbitmap, const bitmap_ind8 &flagsmap, const pen_t *clut,
++		u32 cx, u32 cy, int incxx, int incxy, int count, int mosaic)
++{
++	const u32 xmask = srcbitmap.width() - 1;
++	const u32 ymask = srcbitmap.height() - 1;
++	const u32 widthshifted = srcbitmap.width() << 16;
++	const u32 heightshifted = srcbitmap.height() << 16;
++
++	const u16 *src = nullptr;
++	const u8 *flags = nullptr;
++	if (!Rotated)
++	{
++		if (!Wrap && cy >= heightshifted)
++			return;
++		const u32 row = Wrap ? ((cy >> 16) & ymask) : (cy >> 16);
++		src = &srcbitmap.pix(row);
++		flags = &flagsmap.pix(row);
++
++		if (Wrap && incxx == 0x10000 && !mosaic)
++		{
++			int x = 0;
++			while (x < count)
++			{
++				const u32 start = ((cx >> 16) + x) & xmask;
++				const int run = std::min<int>(count - x, xmask + 1 - start);
++				draw_run<Mix>(dest + x, src + start, flags + start, clut, run);
++				x += run;
++			}
++			return;
++		}
++	}
++
++	if (!Rotated && !Wrap && incxx == 0x10000 && !mosaic)
++	{
++		// positions are 16 bits wide, so a negative start comes into view later on the line
++		const u32 pos = cx >> 16;
++		const int first = (pos <= xmask) ? 0 : (0x10000 - pos);
++		const u32 start = (pos + first) & 0xffff;
++		const int run = std::min<int>(count - first, xmask + 1 - start);
++		if (run > 0)
++			draw_run<Mix>(dest + first, src + start, flags + start, clut, run);
++		return;
++	}
++
++	int mosaic_counter = 0;
++	u8 masksrc = 0;
++	u16 datasrc = 0;
++	for (int x = 0; x < count; x++, cx += incxx, cy += incxy)
++	{
++		if (!Wrap && (cx >= widthshifted || (Rotated && cy >= heightshifted)))
++			continue;
++
++		if (mosaic_counter == 0)
++		{
++			const u32 sx = Wrap ? ((cx >> 16) & xmask) : (cx >> 16);
++			if (Rotated)
++			{
++				const u32 sy = Wrap ? ((cy >> 16) & ymask) : (cy >> 16);
++				masksrc = flagsmap.pix(sy, sx) & TILE_OPAQUE_MASK;
++				datasrc = srcbitmap.pix(sy, sx);
++			}
++			else
++			{
++				masksrc = flags[sx] & TILE_OPAQUE_MASK;
++				datasrc = src[sx];
++			}
++			mosaic_counter = mosaic;
++		}
++		else
++		{
++			mosaic_counter--;
++		}
++
++		if (masksrc == TILE_OPAQUE)
++			dest[x] = Mix::mix(dest[x], clut[datasrc]);
++	}
++}
++
++template <class Mix>
++void draw_roz_row(u32 *dest, const bitmap_ind16 &srcbitmap, const bitmap_ind8 &flagsmap, const pen_t *clut,
++		u32 cx, u32 cy, int incxx, int incxy, int count, int mosaic, bool rotated, bool wrap)
++{
++	if (rotated)
++	{
++		if (wrap)
++			draw_roz_row<Mix, true, true>(dest, srcbitmap, flagsmap, clut, cx, cy, incxx, incxy, count, mosaic);
++		else
++			draw_roz_row<Mix, true, false>(dest, srcbitmap, flagsmap, clut, cx, cy, incxx, incxy, count, mosaic);
++	}
++	else
++	{
++		if (wrap)
++			draw_roz_row<Mix, false, true>(dest, srcbitmap, flagsmap, clut, cx, cy, incxx, incxy, count, mosaic);
++		else
++			draw_roz_row<Mix, false, false>(dest, srcbitmap, flagsmap, clut, cx, cy, incxx, incxy, count, mosaic);
++	}
++}
++
++} // anonymous namespace
+ 
+ void hng64_state::tilemap_draw_roz_core_line(
+-		screen_device &screen, bitmap_rgb32 &destbitmap, const rectangle &cliprect, tilemap_t *tmap,
+-		int wraparound, u8 drawformat, u8 alpha, u8 mosaic, u8 tm, int splitside)
++		bitmap_rgb32 &destbitmap, const rectangle &cliprect, const compose_tilemap &tmap,
++		int wraparound, u8 drawformat, u8 mosaic, u8 tm, int splitside)
+ {
+ 	int source_line_to_use = cliprect.min_y;
+ 	source_line_to_use = (source_line_to_use / (mosaic+1)) * (mosaic+1);
+@@ -143,14 +291,14 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 	int xinc, xinc2, yinc, yinc2;
+ 	s32 xtopleft;
+ 	s32 ytopleft;
+-	const u16 scrollbase = get_scrollbase(tm);
+-	const u16 tileregs = get_tileregs(tm);
++	const u16 scrollbase = m_frame.scrollbase(tm);
++	const u16 tileregs = m_frame.tileregs(tm);
+ 	const u8 not_line_mode = (tileregs & 0x0800) >> 11;
+ 
+ 	if (not_line_mode)
+ 	{
+ 		// 0x1000 is set up the buriki 2nd title screen with rotating logo and in fatal fury at various times?
+-		const int global_alt_scroll_register_format = m_videoregs[0x00] & 0x04000000;
++		const int global_alt_scroll_register_format = m_frame.videoregs[0x00] & 0x04000000;
+ 
+ 
+ 		if (global_alt_scroll_register_format) // globally selects alt scroll register layout???
+@@ -176,24 +324,24 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 			if (0)
+ 				if (tm == 3)
+ 					popmessage("X %08x X %08x X %08x X(?) %08x | Y %08x Y %08x Y %08x Y(?) %08x",
+-						m_videoram[(0x40000 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40004 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40010 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40014 + (scrollbase << 4)) / 4],  // unused? (dupe value on fatfurwa, 00 on rest)
+-
+-						m_videoram[(0x40008 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40018 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x4000c + (scrollbase << 4)) / 4],
+-						m_videoram[(0x4001c + (scrollbase << 4)) / 4]); // unused? (dupe value on fatfurwa, 00 on rest)
++						m_frame.scroll[(0x00000 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00004 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00010 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00014 + (scrollbase << 4)) / 4],  // unused? (dupe value on fatfurwa, 00 on rest)
++
++						m_frame.scroll[(0x00008 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00018 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x0000c + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x0001c + (scrollbase << 4)) / 4]); // unused? (dupe value on fatfurwa, 00 on rest)
+ #endif
+ 
+-			xtopleft = (m_videoram[(0x40000 + (scrollbase << 4)) / 4]);
+-			const s32 xalt = (m_videoram[(0x40004 + (scrollbase << 4)) / 4]); // middle screen point
+-			const s32 xmiddle = (m_videoram[(0x40010 + (scrollbase << 4)) / 4]);
++			xtopleft = (m_frame.scroll[(0x00000 + (scrollbase << 4)) / 4]);
++			const s32 xalt = (m_frame.scroll[(0x00004 + (scrollbase << 4)) / 4]); // middle screen point
++			const s32 xmiddle = (m_frame.scroll[(0x00010 + (scrollbase << 4)) / 4]);
+ 
+-			ytopleft = (m_videoram[(0x40008 + (scrollbase << 4)) / 4]);
+-			const s32 yalt = (m_videoram[(0x40018 + (scrollbase << 4)) / 4]); // middle screen point
+-			const s32 ymiddle = (m_videoram[(0x4000c + (scrollbase << 4)) / 4]);
++			ytopleft = (m_frame.scroll[(0x00008 + (scrollbase << 4)) / 4]);
++			const s32 yalt = (m_frame.scroll[(0x00018 + (scrollbase << 4)) / 4]); // middle screen point
++			const s32 ymiddle = (m_frame.scroll[(0x0000c + (scrollbase << 4)) / 4]);
+ 
+ 			xinc = (xmiddle - xtopleft) / 512;
+ 			yinc = (ymiddle - ytopleft) / 512;
+@@ -211,16 +359,16 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 			if (0)
+ 				if (tm == 3)
+ 					popmessage("%08x %08x %08x %08x",
+-						m_videoram[(0x40010 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40014 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x40018 + (scrollbase << 4)) / 4],
+-						m_videoram[(0x4001c + (scrollbase << 4)) / 4]);
++						m_frame.scroll[(0x00010 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00014 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x00018 + (scrollbase << 4)) / 4],
++						m_frame.scroll[(0x0001c + (scrollbase << 4)) / 4]);
+ #endif
+ 
+ 			s32 xmiddle;
+ 			s32 ymiddle;
+ 
+-			const u32& global_tileregs = m_videoregs[0x00];
++			const u32& global_tileregs = m_frame.videoregs[0x00];
+ 			const int global_zoom_disable = global_tileregs & 0x00010000;
+ 			if (global_zoom_disable) // disable all scrolling / zoom (test screen) (maybe)
+ 			{
+@@ -237,26 +385,26 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 			}
+ 			else
+ 			{
+-				xtopleft = (m_videoram[(0x40000 + (scrollbase << 4)) / 4]);
+-				xmiddle = (m_videoram[(0x40004 + (scrollbase << 4)) / 4]); // middle screen point
+-				ytopleft = (m_videoram[(0x40008 + (scrollbase << 4)) / 4]);
+-				ymiddle = (m_videoram[(0x4000c + (scrollbase << 4)) / 4]); // middle screen point
++				xtopleft = (m_frame.scroll[(0x00000 + (scrollbase << 4)) / 4]);
++				xmiddle = (m_frame.scroll[(0x00004 + (scrollbase << 4)) / 4]); // middle screen point
++				ytopleft = (m_frame.scroll[(0x00008 + (scrollbase << 4)) / 4]);
++				ymiddle = (m_frame.scroll[(0x0000c + (scrollbase << 4)) / 4]); // middle screen point
+ 
+ 				if (splitside == 1)
+ 				{
+-					xtopleft += ((m_videoregs[0x0a] >> 0) & 0xffff) << 16;
+-					ytopleft += ((m_videoregs[0x0a] >> 16) & 0xffff) << 16;
++					xtopleft += ((m_frame.videoregs[0x0a] >> 0) & 0xffff) << 16;
++					ytopleft += ((m_frame.videoregs[0x0a] >> 16) & 0xffff) << 16;
+ 
+-					xmiddle += ((m_videoregs[0x0a] >> 0) & 0xffff) << 16;
+-					ymiddle += ((m_videoregs[0x0a] >> 16) & 0xffff) << 16;
++					xmiddle += ((m_frame.videoregs[0x0a] >> 0) & 0xffff) << 16;
++					ymiddle += ((m_frame.videoregs[0x0a] >> 16) & 0xffff) << 16;
+ 				}
+ 				else if (splitside == 2)
+ 				{
+-					xtopleft += ((m_videoregs[0x9] >> 0) & 0xffff) << 16;
+-					ytopleft += ((m_videoregs[0x9] >> 16) & 0xffff) << 16;
++					xtopleft += ((m_frame.videoregs[0x9] >> 0) & 0xffff) << 16;
++					ytopleft += ((m_frame.videoregs[0x9] >> 16) & 0xffff) << 16;
+ 
+-					xmiddle += ((m_videoregs[0x09] >> 0) & 0xffff) << 16;
+-					ymiddle += ((m_videoregs[0x09] >> 16) & 0xffff) << 16;
++					xmiddle += ((m_frame.videoregs[0x09] >> 0) & 0xffff) << 16;
++					ymiddle += ((m_frame.videoregs[0x09] >> 16) & 0xffff) << 16;
+ 				}
+ 			}
+ 
+@@ -268,11 +416,11 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 	}
+ 	else // line mode
+ 	{
+-		const int global_alt_scroll_register_format = m_videoregs[0x00] & 0x04000000;
++		const int global_alt_scroll_register_format = m_frame.videoregs[0x00] & 0x04000000;
+ 		s32 xmiddle;
+ 		s32 ymiddle;
+ 
+-		const u32& global_tileregs = m_videoregs[0x00];
++		const u32& global_tileregs = m_frame.videoregs[0x00];
+ 		const int global_zoom_disable = global_tileregs & 0x00010000;
+ 		if (global_zoom_disable) // disable all scrolling / zoom (test screen) (maybe)
+ 		{
+@@ -289,11 +437,11 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 		else
+ 		{
+ 			u16 line = source_line_to_use;
+-			xtopleft = (m_videoram[(0x40000 + (scrollbase << 4)) / 4]);
+-			xmiddle = (m_videoram[(0x40004 + (scrollbase << 4)) / 4]); // middle screen point
++			xtopleft = (m_frame.scroll[(0x00000 + (scrollbase << 4)) / 4]);
++			xmiddle = (m_frame.scroll[(0x00004 + (scrollbase << 4)) / 4]); // middle screen point
+ 
+-			u32 xtopleft2 = (m_videoram[(0x40000 + (line * 0x10) + (scrollbase << 4)) / 4]);
+-			u32 xmiddle2 = (m_videoram[(0x40004 + (line * 0x10) + (scrollbase << 4)) / 4]); // middle screen point
++			u32 xtopleft2 = (m_frame.scroll[(0x00000 + (line * 0x10) + (scrollbase << 4)) / 4]);
++			u32 xmiddle2 = (m_frame.scroll[(0x00004 + (line * 0x10) + (scrollbase << 4)) / 4]); // middle screen point
+ 
+ 			if ((xtopleft2 & 0xff) == 0x00)// set to 0x00 if we should use the line data?
+ 				xtopleft = xtopleft2;
+@@ -301,8 +449,8 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 			if ((xmiddle2 & 0xff) == 0x00) // also set to 0x00 if we should use the line data?
+ 				xmiddle = xmiddle2;
+ 
+-			ytopleft = (m_videoram[(0x40008 + (line * 0x10) + (scrollbase << 4)) / 4]);
+-			ymiddle = (m_videoram[(0x4000c + (line * 0x10) + (scrollbase << 4)) / 4]); // middle screen point
++			ytopleft = (m_frame.scroll[(0x00008 + (line * 0x10) + (scrollbase << 4)) / 4]);
++			ymiddle = (m_frame.scroll[(0x0000c + (line * 0x10) + (scrollbase << 4)) / 4]); // middle screen point
+ 		}
+ 
+ 		if (global_alt_scroll_register_format) // globally selects alt scroll register layout???
+@@ -334,207 +482,41 @@ void hng64_state::tilemap_draw_roz_core_line(
+ 	const pen_t *clut;
+ 
+ 	// allow one of the 2 pairs of fade values to be used (complete guess! but fatfurwa turns this bit on whenever it wants to do a fade effect and off when it's done)
+-	if (BIT(get_tileregs(tm), 7))
++	if (BIT(m_frame.tileregs(tm), 7))
+ 	{
+ 		// which one depends on target layer? (also complete guess!)
+ 		// (buriki intro suggests this is wrong, it should be fading tilemaps to black on the discipline name screens with a full subtractive blend, but picks the wrong register?
+ 		//  as we're already using this to decide which layer we're on for blending, it's probably not got a double use)
+-		if (BIT(get_tileregs(tm), 5))
++		if (BIT(m_frame.tileregs(tm), 5))
+ 		{
+-			clut = &m_palette_fade0->pen(0);
++			clut = m_frame.pens_fade0;
+ 		}
+ 		else
+ 		{
+-			clut = &m_palette_fade1->pen(0);
++			clut = m_frame.pens_fade1;
+ 		}
+ 	}
+ 	else
+ 	{
+-		clut = &m_palette->pen(0);
++		clut = m_frame.pens;
+ 	}
+ 
+-	bitmap_ind8 &priority_bitmap = screen.priority();
+-	const bitmap_ind16 &srcbitmap = tmap->pixmap();
+-	const bitmap_ind8 &flagsmap = tmap->flagsmap();
+-	const int xmask = srcbitmap.width()-1;
+-	const int ymask = srcbitmap.height()-1;
+-	const int widthshifted = srcbitmap.width() << 16;
+-	const int heightshifted = srcbitmap.height() << 16;
+-	u32 priority = 0;
+-	u8 mask = 0x1f;
+-	u8 value = 0x10;
+-
+ 	/* pre-advance based on the cliprect */
+ 	startx += cliprect.min_x * incxx + source_line_to_use * incyx;
+ 	starty += cliprect.min_x * incxy + source_line_to_use * incyy;
+ 
+-	/* extract start/end points */
+-	int sx = cliprect.min_x;
+-	int sy = cliprect.min_y;
+-	int ex = cliprect.max_x;
+-
+-	if (incxy == 0 && incyx == 0 && !wraparound)
+-	{
+-		/* optimized loop for the not rotated case */
+-		/* skip without drawing until we are within the bitmap */
+-		while (startx >= widthshifted && sx <= ex)
+-		{
+-			startx += incxx;
+-			sx++;
+-		}
+-
+-		/* early exit if we're done already */
+-		if (sx > ex)
+-			return;
+-
+-		/* only draw if Y is within range */
+-		if (starty < heightshifted)
+-		{
+-			/* initialize X counters */
+-			int x = sx;
+-			u32 cx = startx;
+-			u32 cy = starty >> 16;
+-
+-			/* get source and priority pointers */
+-			u8 *pri = &priority_bitmap.pix(sy, sx);
+-			u16 const *const src = &srcbitmap.pix(cy);
+-			u8 const *const maskptr = &flagsmap.pix(cy);
+-			u32 *dest = &destbitmap.pix(sy, sx);
+-
+-			/* loop over columns */
+-			int mosaic_counter = 0;
+-			u16 masksrc = 0;
+-			u16 datasrc = 0;
+-
+-			while (x <= ex && cx < widthshifted)
+-			{
+-				u16 srcoffset = cx >> 16;
+-
+-				if (mosaic_counter == 0)
+-				{
+-					masksrc = (maskptr[srcoffset] & mask);
+-					datasrc = src[srcoffset];
+-					mosaic_counter = mosaic;
+-				}
+-				else
+-				{
+-					mosaic_counter--;
+-				}
+-
+-				/* plot if we match the mask */
+-				if (masksrc == value)
+-				{
+-					HNG64_ROZ_PLOT_PIXEL(datasrc);
+-					*pri = (*pri & (priority >> 8)) | priority;
+-				}
+-
+-				/* advance in X */
+-				cx += incxx;
+-				x++;
+-				dest++;
+-				pri++;
+-			}
+-		}
+-	}
+-	else if (wraparound)
+-	{
+-		/* wraparound case */
+-		/* initialize X counters */
+-		int x = sx;
+-		u32 cx = startx;
+-		u32 cy = starty;
+-
+-		/* get dest and priority pointers */
+-		u32 *dest = &destbitmap.pix(sy, sx);
+-		u8 *pri = &priority_bitmap.pix(sy, sx);
+-
+-		/* loop over columns */
+-		int mosaic_counter = 0;
+-		u16 masksrc = 0;
+-		u16 datasrc = 0;
+-
+-		while (x <= ex)
+-		{
+-			u16 srcoffset = (cx >> 16) & xmask;
+-			u16 srcyoffset = (cy >> 16) & ymask;
+-
+-			if (mosaic_counter == 0)
+-			{
+-				masksrc = (flagsmap.pix(srcyoffset, srcoffset) & mask);
+-				datasrc = srcbitmap.pix(srcyoffset, srcoffset);
+-				mosaic_counter = mosaic;
+-			}
+-			else
+-			{
+-				mosaic_counter--;
+-			}
+-			/* plot if we match the mask */
+-			if (masksrc == value)
+-			{
+-				HNG64_ROZ_PLOT_PIXEL(datasrc);
+-				*pri = (*pri & (priority >> 8)) | priority;
+-			}
+-
+-			/* advance in X */
+-			cx += incxx;
+-			cy += incxy;
+-			x++;
+-			dest++;
+-			pri++;
+-		}
+-	}
+-	/* non-wraparound case */
+-	else
+-	{
+-		/* initialize X counters */
+-		int x = sx;
+-		u32 cx = startx;
+-		u32 cy = starty;
+-
+-		/* get dest and priority pointers */
+-		u32 *dest = &destbitmap.pix(sy, sx);
+-		u8 *pri = &priority_bitmap.pix(sy, sx);
+-
+-		int mosaic_counter = 0;
+-		u16 masksrc = 0;
+-		u16 datasrc = 0;
+-
+-		/* loop over columns */
+-		while (x <= ex)
+-		{
+-			u16 srcoffset = cx >> 16;
+-			u16 srcyoffset = cy >> 16;
+-
+-			/* plot if we're within the bitmap and we match the mask */
+-
+-			if (cx < widthshifted && cy < heightshifted)
+-			{
+-				if (mosaic_counter == 0)
+-				{
+-					masksrc = (flagsmap.pix(srcyoffset, srcoffset) & mask);
+-					datasrc = srcbitmap.pix(srcyoffset, srcoffset);
+-					mosaic_counter = mosaic;
+-				}
+-				else
+-				{
+-					mosaic_counter--;
+-				}
+-
+-				if (masksrc == value)
+-				{
+-					HNG64_ROZ_PLOT_PIXEL(datasrc);
+-					*pri = (*pri & (priority >> 8)) | priority;
+-				}
+-
+-			}
+-			/* advance in X */
+-			cx += incxx;
+-			cy += incxy;
+-			x++;
+-			dest++;
+-			pri++;
+-		}
+-	}
++	const bool rotated = incxy != 0; // the source row changes along the line
++	const int count = cliprect.max_x - cliprect.min_x + 1;
++	if (count <= 0)
++		return;
++	u32 *const dest = &destbitmap.pix(cliprect.min_y, cliprect.min_x);
++
++	if (drawformat == 1)
++		draw_roz_row<mix_copy>(dest, *tmap.pixmap, *tmap.flagsmap, clut, startx, starty, incxx, incxy, count, mosaic, rotated, wraparound);
++	else if (drawformat == 2)
++		draw_roz_row<mix_add>(dest, *tmap.pixmap, *tmap.flagsmap, clut, startx, starty, incxx, incxy, count, mosaic, rotated, wraparound);
++	else if (drawformat == 3)
++		draw_roz_row<mix_alpha>(dest, *tmap.pixmap, *tmap.flagsmap, clut, startx, starty, incxx, incxy, count, mosaic, rotated, wraparound);
+ }
+ 
+ 
+@@ -598,14 +580,14 @@ int hng64_state::get_blend_mode(int tm)
+ 	// it doesn't seem to be 100% on sams64_2 select screen when the mode select circle moves down - that is a blended sprite and blended tilemap mixing in a weird way to produce a darker than expected image as there are can be no other components in said mix
+ 
+ 	u8 blendmode = 1;
+-	if (BIT(get_tileregs(tm), 5)) // for layers with L(1)
++	if (BIT(m_frame.tileregs(tm), 5)) // for layers with L(1)
+ 	{
+-		if (BIT(m_tcram[0x0c / 4], 2))
++		if (BIT(m_frame.tcram[0x0c / 4], 2))
+ 			blendmode = 2;
+ 	}
+ 	else // for layers with L(0)
+ 	{
+-		if (BIT(m_tcram[0x0c / 4], 26))
++		if (BIT(m_frame.tcram[0x0c / 4], 26))
+ 			blendmode = 2;
+ 	}
+ 
+@@ -613,10 +595,29 @@ int hng64_state::get_blend_mode(int tm)
+ }
+ 
+ 
+-void hng64_state::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int tm, int flags, int line)
++// the tilemap a layer currently uses, or nullptr if the layer is disabled
++tilemap_t *hng64_state::active_tilemap(int tm)
+ {
+-	// Useful bits from the global tilemap flags
++	const u16 tileregs = get_tileregs(tm);
++
++	// this bit is used to disable tilemaps, note on fatfurwa a raster interrupt is used to change this mid-screen, swapping between
++	// the background layers and the floor being enabled!
++	if (!BIT(tileregs, 6))
++		return nullptr;
++
++	// Select the proper tilemap size
++	const bool big = BIT(tileregs, 9);
++	if (!big)
++		return m_tilemap[tm].m_tilemap_8x8; // _alt
+ 	const int global_dimensions = (m_videoregs[0x00] & 0x03000000) >> 24;
++	return (global_dimensions == 0) ? m_tilemap[tm].m_tilemap_16x16 : m_tilemap[tm].m_tilemap_16x16_alt;
++}
++
++// draws a single row; called from several threads at once, for different rows
++void hng64_state::draw_tilemap(bitmap_rgb32 &bitmap, const rectangle &cliprect, const compose_tilemap &tilemap, int tm, int line)
++{
++	// Useful bits from the global tilemap flags
++	const int global_dimensions = (m_frame.videoregs[0x00] & 0x03000000) >> 24;
+ 
+ #if HNG64_VIDEO_DEBUG
+ 	if ((global_dimensions != 0) && (global_dimensions != 3))
+@@ -624,65 +625,60 @@ void hng64_state::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, cons
+ #endif
+ 
+ 	// Determine which tilemap registers and scroll base this tilemap uses
+-	const u16 tileregs = get_tileregs(tm);
++	const u16 tileregs = m_frame.tileregs(tm);
+ 
+ 	// Useful bits from the tilemap registers
+ 	const u8 mosaic = (tileregs & 0xf000) >> 12;
+ 	//const u8 bpp = BIT(tileregs, 10); // not used?
+-	const u8 big = BIT(tileregs, 9);
+-	const u8 enable = BIT(tileregs, 6);
+ 	const u8 wrap = BIT(tileregs, 8);
+ 
+-	// this bit is used to disable tilemaps, note on fatfurwa a raster interrupt is used to change this mid-screen, swapping between
+-	// the background layers and the floor being enabled!
+-	if (!enable)
+-	{
+-		return;
+-	}
+-
+-	// Select the proper tilemap size
+-	tilemap_t* tilemap = nullptr;
+-	if (global_dimensions == 0)
+-	{
+-		if (big) tilemap = m_tilemap[tm].m_tilemap_16x16;
+-		else tilemap = m_tilemap[tm].m_tilemap_8x8;
+-	}
+-	else
+-	{
+-		if (big) tilemap = m_tilemap[tm].m_tilemap_16x16_alt;
+-		else tilemap = m_tilemap[tm].m_tilemap_8x8; // _alt
+-	}
+-
+ 	rectangle clip = cliprect;
+ 	clip.min_y = clip.max_y = line;
+ 
+-	auto profile = g_profiler.start(PROFILER_TILEMAP_DRAW_ROZ);
+-	/* get the full pixmap for the tilemap */
+-	tilemap->pixmap();
+-
+-	/* then do the roz copy */
+-
+ 	// buriki also turns on bit 0x00000002 and the effect is expected to apply to tm2 and tm3 at least (tm0/tm1 not used at this time)
+ 	// sams64 does not initialize bit 0x00000002 though, only 0x00000001 to 0
+-	const int global_split_format = BIT(m_videoregs[0x00], 0);
++	const int global_split_format = BIT(m_frame.videoregs[0x00], 0);
+ 
+ 	if (global_split_format)
+ 	{
+ 		clip.min_x = 256;
+-		clip.max_x = 512;
+-		tilemap_draw_roz_core_line(screen, bitmap, clip, tilemap, wrap, get_blend_mode(tm), 0x80, mosaic, tm, 1);
++		clip.max_x = cliprect.max_x;
++		tilemap_draw_roz_core_line(bitmap, clip, tilemap, wrap, get_blend_mode(tm), mosaic, tm, 1);
+ 		clip.min_x = 0;
+ 		clip.max_x = 256;
+-		tilemap_draw_roz_core_line(screen, bitmap, clip, tilemap, wrap, get_blend_mode(tm), 0x80, mosaic, tm, 2);
++		tilemap_draw_roz_core_line(bitmap, clip, tilemap, wrap, get_blend_mode(tm), mosaic, tm, 2);
+ 
+ 	}
+ 	else
+ 	{
+-		tilemap_draw_roz_core_line(screen, bitmap, clip, tilemap, wrap, get_blend_mode(tm), 0x80, mosaic, tm, 0);
++		tilemap_draw_roz_core_line(bitmap, clip, tilemap, wrap, get_blend_mode(tm), mosaic, tm, 0);
+ 	}
+ }
+ 
+-void hng64_state::mixsprites_test(screen_device& screen, bitmap_rgb32& bitmap, const rectangle& cliprect, u16 priority, int y)
++// returns a bit per sprite priority (srcpix bits 12-14) that appears on a row
++u8 hng64_state::sprite_priorities(const rectangle &cliprect, int y)
++{
++	const u16 *src = &m_sprite_bitmap.pix(y, cliprect.min_x);
++	const int count = cliprect.width();
++	u8 present = 0;
++	int x = 0;
++	for ( ; x + 4 <= count; x += 4)
++	{
++		u64 four;
++		std::memcpy(&four, src + x, sizeof(four));
++		if (!four)
++			continue;
++		for (int k = 0; k < 4; k++)
++			if (src[x + k] & 0x0fff)
++				present |= 1 << ((src[x + k] >> 12) & 7);
++	}
++	for ( ; x < count; x++)
++		if (src[x] & 0x0fff)
++			present |= 1 << ((src[x] >> 12) & 7);
++	return present;
++}
++
++void hng64_state::mixsprites_test(bitmap_rgb32& bitmap, const rectangle& cliprect, u16 priority, int y)
+ {
+ 	// this correctly allows buriki intro sprites to use regular alpha, not additive
+ 	// while also being correct for sams64, which wants additive, but appears to be
+@@ -690,11 +686,11 @@ void hng64_state::mixsprites_test(screen_device& screen, bitmap_rgb32& bitmap, c
+ 	//
+ 	// the 6 regs around here have the same values in fatfur and buriki, so are unlikely
+ 	// to control the blend type.
+-	//u8 spriteblendtype = (m_tcram[0x10 / 4] >> 16) & 0x10;
++	//u8 spriteblendtype = (m_frame.tcram[0x10 / 4] >> 16) & 0x10;
+ 
+ 	// would be an odd place for it, after the 'vblank' flag but...
+-	const u8 spriteblendtype = BIT(m_tcram[0x4c / 4], 16);
+-	pen_t const* const spriteclut = &m_palette->pen(0);
++	const u8 spriteblendtype = BIT(m_frame.tcram[0x4c / 4], 16);
++	pen_t const* const spriteclut = m_frame.pens;
+ 
+ 	if (true)
+ 	{
+@@ -742,7 +738,268 @@ void hng64_state::mixsprites_test(screen_device& screen, bitmap_rgb32& bitmap, c
+ 	}
+ }
+ 
++/*
++    High internal resolution
++
++    The 3D is rasterised into a buffer (512 * scale) pixels square. The native
++    512 pixel image is still composed as usual, sampling the centre of each
++    block of high resolution pixels, so the emulated output is unchanged. The
++    rows behind the 3D (m_hires_under) and with the 3D (m_hires_mid) are kept,
++    and a second, larger frame is composed: wherever the layers above the 3D
++    left a native pixel untouched, the high resolution 3D is mixed over the
++    layers behind it again; elsewhere the native pixel is enlarged.
++*/
++
++void hng64_state::hires_update_scale()
++{
++	float scale = 1.0f;
++#ifdef __LIBRETRO__
++	scale = hng64_hires_request;
++#endif
++	if (m_hires_sample_scale == scale)
++		return;
++	m_hires_sample_scale = scale;
++
++	finish_compose();
++	m_poly_renderer->set_scale(scale);
++
++	const float s = m_poly_renderer->scale();
++	const int last = m_poly_renderer->width() - 1;
++	for (int i = 0; i < 512; i++)
++		m_hires_sample[i] = (s > 1.0f) ? std::min(last, int((i + 0.5f) * s)) : i;
++}
++
++void hng64_state::hires_copy_rows(bitmap_rgb32 &dst, const bitmap_rgb32 &src, const rectangle &cliprect)
++{
++	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
++		std::copy_n(&src.pix(y, cliprect.min_x), cliprect.width(), &dst.pix(y, cliprect.min_x));
++}
++
++// (re)allocate the output frame and publish it; called before the rows are composed
++void hng64_state::hires_prepare()
++{
++	const rectangle &visarea = m_screen->visible_area();
++	const float s = m_poly_renderer->scale();
++	const int vw = visarea.width(), vh = visarea.height();
++	const int ow = int(vw * s + 0.5f), oh = int(vh * s + 0.5f);
++	if (vw <= 0 || vh <= 0)
++		return;
++
++	if (ow != m_hires_width || oh != m_hires_height || int(m_hires_xmap.size()) != ow)
++	{
++		m_hires_width = ow;
++		m_hires_height = oh;
++		m_hires_frame.assign(size_t(ow) * oh, 0);
++		m_hires_xmap.resize(ow);
++		for (int x = 0; x < ow; x++)
++			m_hires_xmap[x] = visarea.min_x + std::min(vw - 1, int(x / s));
++	}
++
++#ifdef __LIBRETRO__
++	hng64_hires_frame = m_hires_frame.data();
++	hng64_hires_width = ow;
++	hng64_hires_height = oh;
++	hng64_hires_pitch = ow << 2;
++	hng64_hires_ready = true;
++#endif
++}
++
++void hng64_state::hires_compose(const bitmap_rgb32 &bitmap, const rectangle &cliprect)
++{
++	const rectangle &visarea = m_screen->visible_area();
++	const float s = m_poly_renderer->scale();
++	const int vh = visarea.height();
++	const int ow = m_hires_width, oh = m_hires_height;
++
++	// output rows whose native row lies inside this (possibly partial) update
++	const int y0 = std::max(0, int(std::ceil((cliprect.min_y - visarea.min_y) * s - 0.001f)));
++	const int y1 = std::min(oh - 1, int(std::ceil((cliprect.max_y + 1 - visarea.min_y) * s - 0.001f)) - 1);
++
++	const int bw = m_poly_renderer->width(), bh = m_poly_renderer->height();
++	const u16 *color3d = m_frame.color3d;
++	pen_t const *const clut_3d = &m_frame.pens_3d[0];
++	const int ysize = visarea.max_y - visarea.min_y;
++	int xscroll = int(std::lround(m_hires_xscroll * s)) % bw;
++	if (xscroll < 0)
++		xscroll += bw;
++	const int *xmap = m_hires_xmap.data();
++
++	for (int y = y0; y <= y1; y++)
++	{
++		const int ny = visarea.min_y + std::min(vh - 1, int(y / s));
++		const u32 *fin = &bitmap.pix(ny);
++		u32 *dst = &m_hires_frame[size_t(y) * ow];
++
++		if (!m_hires_3d || !ysize)
++		{
++			for (int x = 0; x < ow; x++)
++				dst[x] = fin[xmap[x]];
++			continue;
++		}
++
++		const u32 *mid = &m_hires_mid.pix(ny);
++		const u32 *under = &m_hires_under.pix(ny);
++		// same vertical squash as the native blit (512 buffer rows over the visible height)
++		const int realy = std::min(bh - 1, int(y * 512.0f / ysize));
++		const u16 *src = &color3d[size_t(realy) * bw];
++		int col = xscroll;
++
++		for (int x = 0; x < ow; x++, col = (col + 1 == bw) ? 0 : col + 1)
++		{
++			const int nx = xmap[x];
++			if (fin[nx] != mid[nx])
++			{
++				dst[x] = fin[nx]; // drawn over by a layer above the 3D
++				continue;
++			}
++			const u16 srcpix = src[col];
++			if (srcpix & 0x07ff)
++			{
++				const u32 c = clut_3d[(srcpix & 0xf7ff) | m_hires_palbase];
++				dst[x] = (srcpix & 0x0800) ? alpha_blend_r32(under[nx], c, 0x80) : c;
++			}
++			else
++			{
++				dst[x] = under[nx];
++			}
++		}
++	}
++}
++
++/*
++    Frame composition
++
++    Layer mixing is a large part of the host CPU time but depends on nothing the
++    emulated CPUs do afterwards, so it runs in the background while they carry on
++    with the next frame. screen_update copies the registers, palettes and lists
++    that are needed (m_frame), then queues the work: first the sprites are drawn to
++    their buffer, then bands of rows are composed on several threads.
++*/
++
++// take a copy of everything the drawing code reads
++void hng64_state::snapshot_frame()
++{
++	std::copy_n(&m_videoregs[0], std::size(m_frame.videoregs), m_frame.videoregs);
++	std::copy_n(&m_tcram[0], std::size(m_frame.tcram), m_frame.tcram);
++	std::copy_n(&m_spriteregs[0], std::size(m_frame.spriteregs), m_frame.spriteregs);
++	std::copy_n(&m_spriteram[0], std::size(m_frame.spriteram), m_frame.spriteram);
++	std::copy_n(&m_videoram[0x40000 / 4], std::min<size_t>(m_videoram.length() - 0x40000 / 4, m_frame.scroll.size()), &m_frame.scroll[0]);
++	std::copy_n(&m_palette->pen(0), std::size(m_frame.pens), m_frame.pens);
++	std::copy_n(&m_palette_fade0->pen(0), std::size(m_frame.pens_fade0), m_frame.pens_fade0);
++	std::copy_n(&m_palette_fade1->pen(0), std::size(m_frame.pens_fade1), m_frame.pens_fade1);
++	std::copy_n(&m_palette_3d->pen(0), m_frame.pens_3d.size(), &m_frame.pens_3d[0]);
++	m_frame.color3d = m_poly_renderer->colorBuffer3d();
++}
++
++// Compose a band of rows. Rows are independent, so bands run on several threads at once.
++void hng64_state::compose_rows(bitmap_rgb32 &bitmap, const rectangle &cliprect)
++{
++	bitmap.fill(m_frame.background, cliprect);
++	if (m_compose_layers)
++		draw_layers(bitmap, cliprect);
++	if (m_poly_renderer->scale() > 1.0f)
++		hires_compose(bitmap, cliprect);
++}
++
++void *hng64_state::compose_band_callback(void *param, int threadid)
++{
++	compose_band &band = *reinterpret_cast<compose_band *>(param);
++	hng64_state &state = *band.state;
++	state.compose_rows(*state.m_compose_bitmap, band.clip);
++#ifdef __LIBRETRO__
++	if (state.m_compose_left.fetch_sub(1) == 1 && state.m_compose_deliver)
++		hng64_frame_callback(hng64_hires_frame, hng64_hires_width, hng64_hires_height, hng64_hires_pitch);
++#endif
++	return nullptr;
++}
++
++void *hng64_state::compose_start_callback(void *param, int threadid)
++{
++	hng64_state &state = *reinterpret_cast<hng64_state *>(param);
++	if (state.m_compose_layers)
++		state.draw_sprites_buffer(state.m_compose_clip);
++
++	constexpr int BAND = 16;
++	const rectangle &clip = state.m_compose_clip;
++	int bands = 0;
++	for (int y = clip.min_y; y <= clip.max_y; y += BAND)
++	{
++		compose_band &band = state.m_compose_bands[bands++];
++		band.state = &state;
++		band.clip.set(clip.min_x, clip.max_x, y, std::min(clip.max_y, y + BAND - 1));
++	}
++	state.m_compose_left = bands;
++	osd_work_item_queue_multiple(state.m_compose_queue, &hng64_state::compose_band_callback, bands, &state.m_compose_bands[0], sizeof(compose_band), WORK_ITEM_FLAG_AUTO_RELEASE);
++	return nullptr;
++}
++
++// wait until no composition is running
++void hng64_state::finish_compose()
++{
++	if (m_compose_busy)
++	{
++		osd_work_queue_wait(m_compose_queue, osd_ticks_per_second() * 100);
++		m_compose_busy = false;
++	}
++}
++
++void hng64_state::compose_exit()
++{
++	finish_compose();
++	osd_work_queue_free(m_compose_queue);
++	m_compose_queue = nullptr;
++}
++
+ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
++{
++	finish_compose();
++	if (cliprect.empty())
++		return 0;
++
++	// the rasterizer runs in the background; the 3D has to be complete from here on
++	m_poly_renderer->wait();
++
++	m_hires_3d = false;
++	m_compose_layers = prepare_layers();
++	snapshot_frame();
++
++	if (m_poly_renderer->scale() > 1.0f)
++	{
++		hires_prepare();
++	}
++#ifdef __LIBRETRO__
++	else
++	{
++		// hand the finished bitmap to the frontend as it is, rather than have MAME's
++		// software renderer make a copy
++		const rectangle &visarea = m_screen->visible_area();
++		hng64_hires_frame = &bitmap.pix(visarea.min_y, visarea.min_x);
++		hng64_hires_width = visarea.width();
++		hng64_hires_height = visarea.height();
++		hng64_hires_pitch = bitmap.rowpixels() << 2;
++		hng64_hires_ready = true;
++	}
++#endif
++
++	m_compose_bitmap = &bitmap;
++	m_compose_clip = cliprect;
++
++	// Only the update that completes a frame can be left running, and only if the frontend
++	// takes the frame from the callback: otherwise it expects it when this returns.
++	m_compose_deliver = false;
++#ifdef __LIBRETRO__
++	m_compose_deliver = hng64_frame_callback && cliprect.max_y == m_screen->visible_area().max_y;
++#endif
++	const bool background = m_compose_deliver;
++	m_compose_busy = true;
++	osd_work_item_queue(m_compose_queue, &hng64_state::compose_start_callback, this, WORK_ITEM_FLAG_AUTO_RELEASE);
++	if (!background)
++		finish_compose();
++	return 0;
++}
++
++// Everything that has to happen once, before the rows are drawn. Returns false if the screen is blank.
++bool hng64_state::prepare_layers()
+ {
+ #if 0
+ 	// press in sams64_2 attract mode for a nice debug screen from the game
+@@ -761,22 +1018,17 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
+ 
+ 	// Initialize some buffers
+ 	if (m_fbcontrol[0] & 0x01) //FIXME: Is the register correct? check with HW tests
+-		bitmap.fill(m_palette->pen(0), cliprect);
++		m_frame.background = m_palette->pen(0);
+ 	else
+-		bitmap.fill(m_palette->black_pen(), cliprect);
+-
+-	screen.priority().fill(0x00, cliprect);
++		m_frame.background = m_palette->black_pen();
+ 
+ 	// If the screen is disabled, don't draw anything (m_screen_dis is a shady variable at best)
+ 	if (m_screen_dis)
+-		return 0;
+-
+-	// Draw sprites to buffer for later mixing
+-	draw_sprites_buffer(screen, cliprect);
++		return false;
+ 
+ 	// set during transitions, could be 'disable all palette output'?
+ 	if (BIT(m_tcram[0x24 / 4], 17))
+-		return 0;
++		return false;
+ 
+ 
+ 	// If the auto-animation mask or bits have changed search for tiles using them and mark as dirty
+@@ -832,28 +1084,70 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
+ 		}
+ 	}
+ 
++	// bring the tilemaps that will be drawn up to date, so the rows can be drawn in parallel
++	for (int i = 0; i < 4; i++)
++	{
++		tilemap_t *const tilemap = active_tilemap(i);
++		m_compose_tilemap[i].pixmap = tilemap ? &tilemap->pixmap() : nullptr;
++		m_compose_tilemap[i].flagsmap = tilemap ? &tilemap->flagsmap() : nullptr;
++	}
++
++	const rectangle &visarea = m_screen->visible_area();
++	m_hires_3d = visarea.max_y != visarea.min_y && !(m_fbcontrol[0] & 0x01);
++	if (m_hires_3d)
++	{
++		// this moves the car in the xrally selection screen the correct number of pixels to the left
++		int xscroll = (m_fbscroll[0] >> 21);
++		if (xscroll & 0x400)
++			xscroll -= 0x800;
++
++		// value is midpoint?
++		m_hires_xscroll = xscroll + 256;
++	}
++
++	m_hires_palbase = 0x000;
++	if (BIT(m_fbcontrol[2], 5))
++	{
++		if (!m_roadedge_3d_hack)
++			m_hires_palbase = 0x800;
++	}
++	return true;
++}
++
++// Tilemap and sprite layers of one row, for tilemap priorities first down to last.
++void hng64_state::draw_layer_row(bitmap_rgb32 &bitmap, const rectangle &cliprect, int y, int first, int last, u8 sprites)
++{
++	for (int i = first; i >= last; i--)
++	{
++		for (int j = 0; j < 4; j++)
++		{
++			if (m_compose_tilemap[j].pixmap && (m_frame.tileregs(j) & 0x1f) == i)
++				draw_tilemap(bitmap, cliprect, m_compose_tilemap[j], j, y);
++		}
++
++		if ((i & 3) == 0 && BIT(sprites, i / 4))
++			mixsprites_test(bitmap, cliprect, (i/4)<<12, y);
++	}
++}
++
++void hng64_state::draw_layers(bitmap_rgb32 &bitmap, const rectangle &cliprect)
++{
+ 	// NOTE: buriki 'how to play' might be a sprite vs 3D edge case
+ 	// while the 3D is currently positioned badly due to unhandled 3D packet registers, it should still go behind the shutters, not in front
+ 	// it could also be a unique mixing case
+ 
+ 	// tilemaps with 'priority' 0x10 - 0x1f are always behind the 3d?
++	u8 sprites[512];
+ 	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+ 	{
+-		for (int i = 0x1f; i >= 0x10; i--)
+-		{
+-			for (int j = 0; j < 4; j++)
+-			{
+-				const u16 pri = get_tileregs(j) & 0x1f;
+-
+-				if (pri == i)
+-					draw_tilemap(screen, bitmap, cliprect, j, 0, y);
+-			}
+-
+-			if ((i & 3) == 0)
+-				mixsprites_test(screen, bitmap, cliprect, (i/4)<<12, y);
+-		}
++		sprites[y & 0x1ff] = sprite_priorities(cliprect, y);
++		draw_layer_row(bitmap, cliprect, y, 0x1f, 0x10, sprites[y & 0x1ff]);
+ 	}
+ 
++	const bool hires = m_poly_renderer->scale() > 1.0f;
++	if (hires)
++		hires_copy_rows(m_hires_under, bitmap, cliprect);
++
+ 	/*
+ 	   Each framebuffer has enough RAM for 24 bits of data for a 512x256
+ 	   layer (screen is interlaced, so it doesn't really have 448 pixels
+@@ -866,80 +1160,53 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
+ 	*/
+ 
+ 	// 3d gets drawn next
+-	u16 palbase = 0x000;
+-	if (BIT(m_fbcontrol[2], 5))
++	if (m_hires_3d)
+ 	{
+-		if (!m_roadedge_3d_hack)
+-			palbase = 0x800;
+-	}
+-
+-	rectangle visarea = m_screen->visible_area();
+-	const int ysize = visarea.max_y - visarea.min_y;
+-
+-	if (ysize)
+-	{
+-		const int yinc = (512 << 16) / ysize;
+-
+-		pen_t const* const clut_3d = &m_palette_3d->pen(0);
+-		if (!(m_fbcontrol[0] & 0x01))
++		const rectangle &visarea = m_screen->visible_area();
++		const int yinc = (512 << 16) / (visarea.max_y - visarea.min_y);
++		const u16 palbase = m_hires_palbase;
++		const int xscroll = m_hires_xscroll;
++		pen_t const* const clut_3d = &m_frame.pens_3d[0];
++
++		// Blit the color buffer into the primary bitmap
++		// (when upscaling, sample the centre of each block of high resolution pixels)
++		const int bufferWidth = m_poly_renderer->width();
++		for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+ 		{
+-			// this moves the car in the xrally selection screen the correct number of pixels to the left
+-			int xscroll = (m_fbscroll[0] >> 21);
+-			if (xscroll & 0x400)
+-				xscroll -= 0x800;
++			const int realy = (((y-visarea.min_y) * yinc) >> 16);
+ 
+-			// value is midpoint?
+-			xscroll += 256;
++			const u16 *src = &m_frame.color3d[m_hires_sample[(realy) & 0x1ff] * bufferWidth];
++			u32 *dst = &bitmap.pix(y, cliprect.min_x);
+ 
+-			// Blit the color buffer into the primary bitmap
+-			for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
++			for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+ 			{
+-				const int realy = (((y-visarea.min_y) * yinc) >> 16);
+-
+-				const u16 *src = &m_poly_renderer->colorBuffer3d()[((realy) & 0x1ff) * 512];
+-				u32 *dst = &bitmap.pix(y, cliprect.min_x);
+-
+-				for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
++				const u16 srcpix = src[m_hires_sample[((cliprect.min_x + x) + xscroll) & 0x1ff]];
++				if (srcpix & 0x07ff)
+ 				{
+-					const u16 srcpix = src[((cliprect.min_x + x) + xscroll) & 0x1ff];
+-					if (srcpix & 0x07ff)
++					// format in our framebuffer is llll appp pppp pppp
++					// where l = lighting, a = alpha, p = palindex
++					// our m_palette_3d has 16 copies of the palette at different brightness levels, so we can pass directly
++					if (srcpix & 0x0800)
+ 					{
+-						// format in our framebuffer is llll appp pppp pppp
+-						// where l = lighting, a = alpha, p = palindex
+-						// our m_palette_3d has 16 copies of the palette at different brightness levels, so we can pass directly
+-						if (srcpix & 0x0800)
+-						{
+-							*dst = alpha_blend_r32(*dst, clut_3d[(srcpix & 0xf7ff) | palbase], 0x80);
+-						}
+-						else
+-						{
+-							*dst = clut_3d[(srcpix & 0xf7ff) | palbase];
+-						}
++						*dst = alpha_blend_r32(*dst, clut_3d[(srcpix & 0xf7ff) | palbase], 0x80);
++					}
++					else
++					{
++						*dst = clut_3d[(srcpix & 0xf7ff) | palbase];
+ 					}
+-
+-					dst++;
+ 				}
++
++				dst++;
+ 			}
+ 		}
++
++		if (hires)
++			hires_copy_rows(m_hires_mid, bitmap, cliprect);
+ 	}
+ 
+ 	// tilemaps with 'priority' 0x00 - 0x0f are always above the 3d? - could bit 0x10 really be a 'relative to 3d' bit, rather than a 'relative to other tilemaps' bit?
+ 	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+-	{
+-		for (int i = 0x0f; i >= 0x00; i--)
+-		{
+-			for (int j = 0; j < 4; j++)
+-			{
+-				const u16 pri = get_tileregs(j) & 0x1f;
+-
+-				if (pri == i)
+-					draw_tilemap(screen, bitmap, cliprect, j, 0, y);
+-			}
+-
+-			if ((i & 3) == 0)
+-				mixsprites_test(screen, bitmap, cliprect, (i/4)<<12, y);
+-		}
+-	}
++		draw_layer_row(bitmap, cliprect, y, 0x0f, 0x00, sprites[y & 0x1ff]);
+ 
+ #if HNG64_VIDEO_DEBUG
+ 	if (0)
+@@ -1153,12 +1420,16 @@ u32 hng64_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, cons
+ 
+ 
+ #endif
+-
+-	return 0;
+ }
+ 
+ void hng64_state::screen_vblank(int state)
+ {
++	// apply a new internal resolution between frames, while the rasterizer is idle
++	if (state)
++	{
++		hires_update_scale();
++	}
++
+ 	// rising edge and buffer swap
+ 	if (state && BIT(m_tcram[0x50 / 4], 16))
+ 		clear3d();
+@@ -1492,8 +1763,17 @@ void hng64_state::video_start()
+ 		elem.m_tilemap_16x16_alt->set_transparent_pen(0);
+ 	}
+ 
++	m_compose_queue = osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI | WORK_QUEUE_FLAG_HIGH_FREQ);
++	m_compose_bands = std::make_unique<compose_band[]>(64);
++	m_frame.scroll.resize(0x42000 / 4);     // highest scroll base plus 512 lines
++	m_frame.pens_3d.resize(0x1000 * 0x10);
++	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&hng64_state::compose_exit, this));
++
+ 	// Rasterizer creation
+ 	m_poly_renderer = std::make_unique<hng64_poly_renderer>(*this);
++	hires_update_scale();
++	m_screen->register_screen_bitmap(m_hires_under);
++	m_screen->register_screen_bitmap(m_hires_mid);
+ 
+ 	// 3d information
+ 	m_dl = std::make_unique<u16[]>(0x100);
+diff --git a/src/osd/libretro/libretro-internal/libretro.cpp b/src/osd/libretro/libretro-internal/libretro.cpp
+index 94d4fecaef373e23bd884da9da1908c7f9addab5..17a90c5b3bf85494eecb498ccb4457932b724c91 100644
+--- a/src/osd/libretro/libretro-internal/libretro.cpp
++++ b/src/osd/libretro/libretro-internal/libretro.cpp
+@@ -51,6 +51,23 @@ int video_changed  = VIDEO_CHANGED_NONE;
+ int screen_configured = 0;
+ 
+ static bool draw_this_frame = true;
++
++/* Hyper NeoGeo 64 internal resolution (src/mame/snk/hng64_v.cpp) */
++float hng64_hires_request = 1.0f;
++const uint32_t *hng64_hires_frame = NULL;
++int hng64_hires_width = 0;
++int hng64_hires_pitch = 0;
++int hng64_hires_height = 0;
++bool hng64_hires_ready = false;
++
++/* If set, finished frames are passed to this function from a worker thread, and
++ * retro_run no longer has to wait for them; it then reports a duplicate frame. */
++void (*hng64_frame_callback)(const void *data, unsigned width, unsigned height, size_t pitch) = NULL;
++
++extern "C" RETRO_API void retro_hng64_set_frame_callback(void (*callback)(const void *, unsigned, unsigned, size_t))
++{
++   hng64_frame_callback = callback;
++}
+ static int maincpu_overclock = 100;
+ static int soundcpu_overclock = 100;
+ 
+@@ -543,6 +560,14 @@ static void check_variables(void)
+       }
+    }
+ 
++   var.key   = CORE_NAME "_hng64_scale";
++   var.value = NULL;
++   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++   {
++      float scale = (float)atof(var.value);
++      hng64_hires_request = (scale >= 1.0f && scale <= 4.0f) ? scale : 1.0f;
++   }
++
+    var.key   = CORE_NAME "_cpu_overclock";
+    var.value = NULL;
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+@@ -920,10 +945,18 @@ void retro_run(void)
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+    do_glflush();
+ #else
++#ifndef M16B
++   if (hng64_hires_ready && hng64_frame_callback)
++      video_cb(NULL, hng64_hires_width, hng64_hires_height, hng64_hires_pitch);
++   else if (draw_this_frame && hng64_hires_ready && hng64_hires_frame)
++      video_cb(hng64_hires_frame, hng64_hires_width, hng64_hires_height, hng64_hires_pitch);
++   else
++#endif
+    if (draw_this_frame)
+       video_cb(videoBuffer, fb_width, fb_height, fb_width << LOG_PIXEL_BYTES);
+    else
+       video_cb(NULL, fb_width, fb_height, fb_width << LOG_PIXEL_BYTES);
++   hng64_hires_ready = false;
+ #endif
+    upload_output_audio_buffer();
+ 
+diff --git a/src/osd/modules/render/drawretro.cpp b/src/osd/modules/render/drawretro.cpp
+index a305ec9c2dbe9fde7add2e83b4a525d38c5be99b..ea829b1f9154a7319b1abf9e77269932c7db8c6d 100644
+--- a/src/osd/modules/render/drawretro.cpp
++++ b/src/osd/modules/render/drawretro.cpp
+@@ -62,8 +62,14 @@ int renderer_retro::xy_to_render_target(int x, int y, int *xt, int *yt)
+ //  renderer_retro::draw
+ //============================================================
+ 
++extern bool hng64_hires_ready;
++
+ int renderer_retro::draw(const int update)
+ {
++	// the driver already published a finished frame, which retro_run sends instead
++	if (hng64_hires_ready)
++		return 0;
++
+ 	// get the target bounds
+ 	osd_dim nd = window().get_size();
+ 

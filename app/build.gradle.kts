@@ -61,6 +61,8 @@ android {
 
     buildTypes {
         debug {
+            // Installs beside the release app, whose games and settings it leaves alone.
+            applicationIdSuffix = ".debug"
             isMinifyEnabled = false
             // MAME is unplayable unoptimised; the bridge is always built -O3.
             externalNativeBuild {
@@ -122,8 +124,9 @@ val buildMameCore = tasks.register<Exec>("buildMameCore") {
     val outFile = File(mameLibDir, "arm64-v8a/libmame.so")
     val rebuild = providers.gradleProperty("hyper64.rebuildCore").isPresent
     val ndkDir = androidComponents.sdkComponents.ndkDirectory
-    // Re-run when the build script or MAME patches change, or on request.
+    // Re-run when the build script, compiler profile or MAME patches change, or on request.
     inputs.file(rootProject.file("scripts/build_mame_core.sh"))
+    inputs.file(rootProject.file("scripts/profile/hng64.profdata"))
     inputs.dir(rootProject.file("patches/mame"))
     outputs.file(outFile)
     outputs.upToDateWhen { !rebuild }

@@ -41,7 +41,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/mame/build
-          key: mame-hng64-android-arm64-ndk30.0.16248370-${{ steps.mame.outputs.rev }}
+          key: mame-hng64-android-arm64-ndk30.0.16248370-${{ steps.mame.outputs.rev }}-${{ hashFiles('patches/mame/*', 'scripts/build_mame_core.sh', 'scripts/profile/hng64.profdata') }}
 
       - name: Make Gradle executable
         run: chmod +x ./gradlew

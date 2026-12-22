@@ -11,6 +11,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/resource.h>
+
+// Added by patches/mame: frames composed in the background are passed to this function from a
+// worker thread, and retro_run reports a duplicate frame instead of waiting for them.
+void retro_hng64_set_frame_callback(void (*callback)(const void *data,unsigned width,unsigned height,size_t pitch));
 
 #define JNI(name) Java_com_izzy2lost_hyper64_Player_##name
 static char root[1024], path[1200];
@@ -30,7 +37,7 @@ static atomic_bool optionsChanged;
 static char scaleValue[8]="1.0";
 // Frames per second over the last second, for the on-screen counter.
 static atomic_int fps10;
-static int frames;
+static atomic_int frames;
 static int64_t fpsStart;
 
 static void logger(enum retro_log_level level,const char *fmt,...) {
@@ -66,8 +73,10 @@ static bool environment(unsigned cmd,void *p) {
         struct retro_variable *var=p;
         var->value=NULL;
         if(!strcmp(var->key,"mame_throttle") || !strcmp(var->key,"mame_buttons_profiles") ||
-           !strcmp(var->key,"mame_thread_mode") || !strcmp(var->key,"mame_boot_to_osd"))
+           !strcmp(var->key,"mame_boot_to_osd"))
             var->value="disabled";
+        // Worker threads: 3D rasterising and layer mixing run beside the emulated CPUs.
+        if(!strcmp(var->key,"mame_thread_mode")) var->value="enabled";
         if(!strcmp(var->key,"mame_hng64_scale")) {
             int v=scale10;
             snprintf(scaleValue,sizeof scaleValue,"%d.%d",v/10,v%10);
@@ -95,8 +104,9 @@ static bool environment(unsigned cmd,void *p) {
     }
 }
 // ---- Video: the frame is drawn with OpenGL ES so the screen filter runs on the GPU.
-// Everything here runs on the emulation thread. If EGL is unavailable, frames are copied
-// straight into the window instead (no filter).
+// Everything here runs on the render thread, which owns the window; the core only copies each
+// frame into a free slot, so uploads and vsync never hold it up. If EGL is
+// unavailable, frames are copied straight into the window instead (no filter).
 enum { FILTER_SHARP, FILTER_SMOOTH, FILTER_PIXELS, FILTER_CRT, FILTERS };
 static EGLDisplay display=EGL_NO_DISPLAY;
 static EGLContext context=EGL_NO_CONTEXT;
@@ -104,8 +114,6 @@ static EGLSurface eglSurface=EGL_NO_SURFACE;
 static EGLConfig config;
 static GLuint programs[FILTERS], texture, quad;
 static int texW, texH, texFormat;
-static uint32_t *repack;
-static size_t repackSize;
 
 static const char *vertexShader=
     "attribute vec2 pos; varying vec2 uv;\n"
@@ -212,18 +220,10 @@ static void unbindGl(void) {
     eglDestroySurface(display,eglSurface);
     eglSurface=EGL_NO_SURFACE;
 }
-static bool drawGl(const void *data,unsigned w,unsigned h,size_t pitch) {
+// The rows are tightly packed: GLES 2 cannot skip row padding.
+static bool drawGl(const void *data,unsigned w,unsigned h) {
     if(eglSurface==EGL_NO_SURFACE && !bindGl()) return false;
     const bool rgb565=format==RETRO_PIXEL_FORMAT_RGB565;
-    const size_t bpp=rgb565?2:4;
-    // GLES 2 cannot skip row padding, so pack the rows tightly when needed.
-    if(pitch!=w*bpp) {
-        size_t need=(size_t)w*h*bpp;
-        if(need>repackSize) { free(repack); repack=malloc(need); repackSize=repack?need:0; }
-        if(!repack) return true;
-        for(unsigned j=0;j<h;j++) memcpy((uint8_t*)repack+j*w*bpp,(const uint8_t*)data+j*pitch,w*bpp);
-        data=repack;
-    }
     GLenum fmt=rgb565?GL_RGB:GL_RGBA, type=rgb565?GL_UNSIGNED_SHORT_5_6_5:GL_UNSIGNED_BYTE;
     glBindTexture(GL_TEXTURE_2D,texture);
     if((int)w!=texW || (int)h!=texH || (int)format!=texFormat) {
@@ -283,15 +283,99 @@ static void drawCpu(const void *data,unsigned w,unsigned h,size_t pitch) {
     ANativeWindow_unlockAndPost(window);
 }
 static bool cpuOnly;
-static void video(const void *data,unsigned w,unsigned h,size_t pitch) {
-    if(!data || !window || !w || !h) return;
-    frames++;
-    if(!cpuOnly && drawGl(data,w,h,pitch)) return;
+static void present(const void *data,unsigned w,unsigned h) {
+    if(!window) return;
+    if(!cpuOnly && drawGl(data,w,h)) return;
     if(!cpuOnly) {
         __android_log_print(ANDROID_LOG_WARN,"Hyper64","OpenGL ES unavailable; drawing without filters");
         cpuOnly=true;
     }
-    drawCpu(data,w,h,pitch);
+    drawCpu(data,w,h,w*(format==RETRO_PIXEL_FORMAT_RGB565?2:4));
+}
+
+// Three slots: one being drawn, one waiting, one being filled. A newer frame replaces a waiting one.
+static struct { void *data; size_t size; unsigned w,h; } slots[3];
+static int waiting=-1, drawing=-1;
+static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake=PTHREAD_COND_INITIALIZER, switched=PTHREAD_COND_INITIALIZER;
+static pthread_t renderer;
+static bool rendering, stopRenderer, switchWindow;
+static ANativeWindow *nextWindow;
+
+static void *renderLoop(void *arg) {
+    setpriority(PRIO_PROCESS,gettid(),-4);
+    pthread_mutex_lock(&lock);
+    for(;;) {
+        while(!switchWindow && !stopRenderer && waiting<0) pthread_cond_wait(&wake,&lock);
+        if(switchWindow) {
+            unbindGl();
+            if(window) ANativeWindow_release(window);
+            window=nextWindow; nextWindow=NULL;
+            width=height=0;
+            switchWindow=false;
+            pthread_cond_broadcast(&switched);
+            continue;
+        }
+        if(stopRenderer) break;
+        drawing=waiting; waiting=-1;
+        pthread_mutex_unlock(&lock);
+        present(slots[drawing].data,slots[drawing].w,slots[drawing].h);
+        pthread_mutex_lock(&lock);
+        drawing=-1;
+    }
+    pthread_mutex_unlock(&lock);
+    destroyGl();
+    if(window) ANativeWindow_release(window);
+    window=NULL;
+    return NULL;
+}
+// Hands the window (or NULL) to the render thread and waits until the old one is no longer used.
+static void setWindow(ANativeWindow *w) {
+    pthread_mutex_lock(&lock);
+    if(!rendering) rendering=!pthread_create(&renderer,NULL,renderLoop,NULL);
+    if(rendering) {
+        nextWindow=w; switchWindow=true;
+        pthread_cond_signal(&wake);
+        while(switchWindow) pthread_cond_wait(&switched,&lock);
+    } else if(w) ANativeWindow_release(w);
+    pthread_mutex_unlock(&lock);
+}
+static void stopRendering(void) {
+    pthread_mutex_lock(&lock);
+    bool join=rendering;
+    stopRenderer=true;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    if(join) pthread_join(renderer,NULL);
+    rendering=stopRenderer=false; waiting=-1;
+    for(int i=0;i<3;i++) { free(slots[i].data); slots[i].data=NULL; slots[i].size=0; }
+}
+// Called on the emulation thread, or on one of the core's workers for frames it finishes in the
+// background.
+static void video(const void *data,unsigned w,unsigned h,size_t pitch) {
+    if(!data || !w || !h) return;
+    static pthread_mutex_t filling=PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&filling);
+    frames++;
+    pthread_mutex_lock(&lock);
+    int i=0;
+    while(i==waiting || i==drawing) i++;
+    pthread_mutex_unlock(&lock);
+    const size_t row=w*(format==RETRO_PIXEL_FORMAT_RGB565?2:4);
+    if(slots[i].size<row*h) {
+        free(slots[i].data);
+        slots[i].data=malloc(row*h);
+        slots[i].size=slots[i].data?row*h:0;
+        if(!slots[i].data) { pthread_mutex_unlock(&filling); return; }
+    }
+    if(pitch==row) memcpy(slots[i].data,data,row*h);
+    else for(unsigned j=0;j<h;j++) memcpy((uint8_t*)slots[i].data+j*row,(const uint8_t*)data+j*pitch,row);
+    slots[i].w=w; slots[i].h=h;
+    pthread_mutex_lock(&lock);
+    waiting=i;
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&filling);
 }
 static void closeAudio(void) {
     if(audio) AAudioStream_close(audio);
@@ -325,10 +409,8 @@ static int16_t input(unsigned port,unsigned device,unsigned index,unsigned id) {
     return 0;
 }
 JNIEXPORT void JNICALL JNI(surface)(JNIEnv *env,jclass cls,jobject s) {
-    unbindGl();
-    if(window) ANativeWindow_release(window);
-    window=s?ANativeWindow_fromSurface(env,s):NULL;
-    width=height=0; next=0;
+    setWindow(s?ANativeWindow_fromSurface(env,s):NULL);
+    next=0;
 }
 // scale: internal resolution in tenths (10 = native, 15 = 1.5x ...); f: screen filter.
 JNIEXPORT void JNICALL JNI(options)(JNIEnv *env,jclass cls,jint scale,jint f) {
@@ -343,8 +425,11 @@ JNIEXPORT jboolean JNICALL JNI(start)(JNIEnv *env,jclass cls,jstring dir,jstring
     snprintf(path,sizeof path,"%s/%s.zip",root,g);
     (*env)->ReleaseStringUTFChars(env,dir,d);
     (*env)->ReleaseStringUTFChars(env,id,g);
+    // Set before the core starts its worker threads, which inherit it.
+    setpriority(PRIO_PROCESS,gettid(),-8);
     retro_set_environment(environment);
     retro_set_video_refresh(video);
+    retro_hng64_set_frame_callback(video);
     retro_set_audio_sample(sample);
     retro_set_audio_sample_batch(batch);
     retro_set_input_poll(pollInput);
@@ -370,8 +455,9 @@ JNIEXPORT jboolean JNICALL JNI(frame)(JNIEnv *env,jclass cls,jint k,jint a,jint 
     retro_run();
     int64_t now=nanos();
     if(now-fpsStart>=1000000000) {
-        if(fpsStart) fps10=(int)(frames*1e10/(now-fpsStart)+.5);
-        fpsStart=now; frames=0;
+        int shown=atomic_exchange(&frames,0);
+        if(fpsStart) fps10=(int)(shown*1e10/(now-fpsStart)+.5);
+        fpsStart=now;
     }
     if(now-next>50000000) next=now;
     next+=(int64_t)(1e9/fps);
@@ -385,6 +471,5 @@ JNIEXPORT void JNICALL JNI(stop)(JNIEnv *env,jclass cls) {
     closeAudio();
     if(loaded) retro_unload_game();
     retro_deinit();
-    JNI(surface)(env,cls,NULL);
-    destroyGl();
+    stopRendering();
 }
