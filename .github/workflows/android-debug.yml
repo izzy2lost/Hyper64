@@ -1,0 +1,57 @@
+name: Android Debug Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37.2" \
+            "build-tools;37.0.0" \
+            "cmake;3.30.3" \
+            "ndk;30.0.16248370"
+
+      # MAME's object files: a cache hit turns the long first core build into a relink.
+      - name: MAME revision
+        id: mame
+        run: echo "rev=$(git -C third_party/mame rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache MAME build
+        uses: actions/cache@v4
+        with:
+          path: third_party/mame/build
+          key: mame-hng64-android-arm64-ndk30.0.16248370-${{ steps.mame.outputs.rev }}
+
+      - name: Make Gradle executable
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK and run tests
+        run: ./gradlew assembleDebug testDebugUnitTest
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyper64-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

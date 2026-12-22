@@ -1,0 +1,5 @@
+[submodule "third_party/mame"]
+	path = third_party/mame
+	url = https://github.com/libretro/mame.git
+	shallow = true
+	ignore = dirty
