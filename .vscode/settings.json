@@ -1,0 +1,4 @@
+{
+    // third_party/mame always shows changes: the build applies patches/mame to it.
+    "git.ignoredRepositories": ["third_party/mame"]
+}
