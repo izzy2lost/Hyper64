@@ -3,7 +3,7 @@
 //   run_core <core.so> <rom folder> <game> <frames> <scale> [report every n frames] [screenshot every n]
 // Environment: PLAY scripted input, THREAD worker threads, ASYNC background frames, NOHASH copy
 // frames instead of hashing them, HASH=file frame hashes, AUD=file raw audio, SHOT=n one
-// screenshot, EXIT normal exit (writes the profile), V verbose log.
+// screenshot, SLOW=ms list frames slower than this, EXIT normal exit (writes the profile), V verbose log.
 #include "libretro.h"
 #include <dlfcn.h>
 #include <stdio.h>
@@ -43,7 +43,7 @@ static void video(const void*d,unsigned w,unsigned h,size_t pitch){double t=now(
  if(d){for(unsigned y=0;y<h;y++){const uint32_t*r=(const uint32_t*)((const char*)d+y*pitch);for(unsigned x=0;x<w;x++){k=(k^(r[x]&0xffffff))*1099511628211ull;}}
  if((ppm&&fr%ppm==0)||(getenv("SHOT")&&atoi(getenv("SHOT"))==fr)){char n[256];snprintf(n,256,"%s_%05d.ppm",tag,fr);FILE*f=fopen(n,"wb");fprintf(f,"P6 %u %u 255\n",w,h);for(unsigned y=0;y<h;y++){const uint8_t*r=(const uint8_t*)d+y*pitch;for(unsigned x=0;x<w;x++){fputc(r[x*4+2],f);fputc(r[x*4+1],f);fputc(r[x*4],f);}}fclose(f);}}
  hash=(hash^k)*1099511628211ull; if(hf)fprintf(hf,"%d %016llx %ux%u\n",fr_cb?fr_cb:fr,(unsigned long long)k,w,h); if(hf&&fr%50==0)fflush(hf); hashT+=now()-t;}
-static int cbn;static uint32_t copybuf[2048*2048];static int nohash,async;
+static int cbn;static uint32_t copybuf[3072*3072];static int nohash,async;
 static void video0(const void*d,unsigned w,unsigned h,size_t p){double t=now();if(d&&nohash)for(unsigned y=0;y<h;y++)memcpy(copybuf+y*w,(const char*)d+y*p,w*4);else if(!async)video(d,w,h,p);if(nohash)hashT+=now()-t;}
 static void framecb(const void*d,unsigned w,unsigned h,size_t p){cbn++;if(nohash){for(unsigned y=0;y<h;y++)memcpy(copybuf+y*w,(const char*)d+y*p,w*4);return;}int k=fr;(void)k;double q=hashT;fr_cb=cbn;video(d,w,h,p);hashT=q;}
 static FILE*af;static size_t batch(const int16_t*s,size_t n){if(getenv("AUD")&&!af)af=fopen(getenv("AUD"),"wb");if(af)fwrite(s,4,n,af);for(size_t i=0;i<n*2;i++)ahash=(ahash^(uint16_t)s[i])*1099511628211ull;return n;}
@@ -60,5 +60,5 @@ int main(int c,char**v){void*h=dlopen(v[1],RTLD_NOW);if(!h){puts(dlerror());retu
  retro_set_environment_(env);retro_set_video_refresh_(video0);retro_set_audio_sample_(smp);retro_set_audio_sample_batch_(batch);retro_set_input_poll_(poll);retro_set_input_state_(input);
  nohash=getenv("NOHASH")!=NULL;async=getenv("ASYNC")!=NULL;if(async){void(*f)(void*)=dlsym(h,"retro_hng64_set_frame_callback");f(framecb);}retro_init_();struct retro_game_info g={.path=path};if(!retro_load_game_(&g)){puts("load failed");return 1;}
  double a=now(),ca=cpu(),pa=pcpu(),A=a;hashT=0;double tot=0;
- int pat=getenv("PROFAT")?atoi(getenv("PROFAT")):0;for(fr=1;fr<=n;fr++){if(pat&&fr==pat){char q[300];snprintf(q,300,"./simpleperf record -e cpu-cycles:u -f 1500 --call-graph fp --duration 6 -o %s -p %d >/dev/null 2>&1 &",getenv("PROF"),getpid());system(q);}retro_run_();if(fr%step==0){double b=now(),cb=cpu(),pb=pcpu();double e=b-a-hashT;printf("%s f%5d  %6.1f fps  main %5.1f ms  allcpu %5.1f ms\n",v[3],fr,step/e,(cb-ca-hashT)*1000/step,(pb-pa-hashT)*1000/step);fflush(stdout);tot+=e;a=now();ca=cpu();pa=pcpu();hashT=0;}}
+ double slow=getenv("SLOW")?atof(getenv("SLOW")):0;int pat=getenv("PROFAT")?atoi(getenv("PROFAT")):0;for(fr=1;fr<=n;fr++){if(pat&&fr==pat){char q[300];snprintf(q,300,"./simpleperf record -e cpu-cycles:u -f 1500 --call-graph fp --duration 6 -o %s -p %d >/dev/null 2>&1 &",getenv("PROF"),getpid());system(q);}double rb=now(),hb=hashT;retro_run_();double took=(now()-rb-(hashT-hb))*1000;if(slow&&fr>60&&took>slow)printf("slow frame %d: %.1f ms\n",fr,took);if(fr%step==0){double b=now(),cb=cpu(),pb=pcpu();double e=b-a-hashT;printf("%s f%5d  %6.1f fps  main %5.1f ms  allcpu %5.1f ms\n",v[3],fr,step/e,(cb-ca-hashT)*1000/step,(pb-pa-hashT)*1000/step);fflush(stdout);tot+=e;a=now();ca=cpu();pa=pcpu();hashT=0;}}
  printf("%s TOTAL %.1f fps video %016llx audio %016llx\n",v[3],n/tot,(unsigned long long)hash,(unsigned long long)ahash);fflush(stdout);if(async)usleep(300000);if(af)fflush(af);if(hf)fflush(hf);if(getenv("EXIT"))exit(0);_exit(0);}

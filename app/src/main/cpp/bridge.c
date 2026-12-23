@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <time.h>
 #include <pthread.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <sys/resource.h>
 
@@ -122,21 +124,27 @@ static const char *vertexShader=
 // lines: the game's native line count (for CRT scanlines when the frame is upscaled);
 // bgr: 1 when the texture holds MAME's XRGB8888 (bytes B,G,R,X).
 static const char *fragmentHeader=
-    "precision mediump float;\n"
+    // mediump cannot address every texel of the larger frames
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
     "varying vec2 uv; uniform sampler2D tex; uniform vec2 size, out_size; uniform float lines, bgr;\n"
     "vec3 fetch(vec2 p){ vec3 c=texture2D(tex,p).rgb; return mix(c,c.bgr,bgr); }\n"
+    // average four samples when the frame is larger than the output, so no texels are skipped
+    "vec3 area(vec2 p){\n"
+    "  vec2 r=size/out_size; if(max(r.x,r.y)<1.25) return fetch(p);\n"
+    "  vec2 d=.25/out_size, e=vec2(d.x,-d.y);\n"
+    "  return (fetch(p-d)+fetch(p+d)+fetch(p-e)+fetch(p+e))*.25; }\n"
     // sharp bilinear: enlarge by the largest whole factor, then smooth only the remainder
     "vec2 sharp(vec2 p){\n"
     "  vec2 t=p*size, f=fract(t)-.5, k=max(floor(out_size/size),1.);\n"
     "  vec2 r=.5-.5/k; f=(f-clamp(f,-r,r))*k+.5;\n"
     "  return (floor(t)+f)/size; }\n";
 static const char *fragmentBodies[FILTERS]={
-    "void main(){ gl_FragColor=vec4(fetch(sharp(uv)),1.); }\n",
-    "void main(){ gl_FragColor=vec4(fetch(uv),1.); }\n",
+    "void main(){ gl_FragColor=vec4(area(sharp(uv)),1.); }\n",
+    "void main(){ gl_FragColor=vec4(area(uv),1.); }\n",
     "void main(){ gl_FragColor=vec4(fetch(uv),1.); }\n",
     // CRT: soft scanlines on the game's own lines plus a faint RGB mask on the output pixels
     "void main(){\n"
-    "  vec3 c=fetch(sharp(uv));\n"
+    "  vec3 c=area(sharp(uv));\n"
     "  float d=fract(uv.y*lines)-.5;\n"
     "  float lum=dot(c,vec3(.3,.59,.11));\n"
     "  float beam=mix(.45,.85,lum);\n"
@@ -302,8 +310,9 @@ static pthread_t renderer;
 static bool rendering, stopRenderer, switchWindow;
 static ANativeWindow *nextWindow;
 
+enum { EMULATION_PRIORITY=-8, RENDER_PRIORITY=-4 };
 static void *renderLoop(void *arg) {
-    setpriority(PRIO_PROCESS,gettid(),-4);
+    setpriority(PRIO_PROCESS,gettid(),RENDER_PRIORITY);
     pthread_mutex_lock(&lock);
     for(;;) {
         while(!switchWindow && !stopRenderer && waiting<0) pthread_cond_wait(&wake,&lock);
@@ -391,10 +400,19 @@ static void openAudio(void) {
        AAudioStream_requestStart(audio)!=AAUDIO_OK) closeAudio();
     AAudioStreamBuilder_delete(builder);
 }
+static int64_t nanos(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
+}
+// Time spent waiting for room in the audio buffer during the current frame.
+static int64_t audioWait;
 static size_t batch(const int16_t *samples,size_t frames) {
+    const int64_t began=nanos();
     if(audio && AAudioStream_write(audio,samples,frames,20000000)<0) {
         closeAudio(); openAudio();
     }
+    audioWait+=nanos()-began;
     return frames;
 }
 static void sample(int16_t l,int16_t r) { int16_t s[]={l,r}; batch(s,1); }
@@ -414,11 +432,44 @@ JNIEXPORT void JNICALL JNI(surface)(JNIEnv *env,jclass cls,jobject s) {
 }
 // scale: internal resolution in tenths (10 = native, 15 = 1.5x ...); f: screen filter.
 JNIEXPORT void JNICALL JNI(options)(JNIEnv *env,jclass cls,jint scale,jint f) {
-    if(scale<10 || scale>40) scale=10;
+    if(scale<10 || scale>60) scale=10;
     if(atomic_exchange(&scale10,scale)!=scale) optionsChanged=true;
     filter=f;
 }
 JNIEXPORT jfloat JNICALL JNI(fps)(JNIEnv *env,jclass cls) { return fps10/10.f; }
+// ---- Performance hints (Android 13+): the system is told how long each frame took and how long it
+// may take, and sets the clock speeds of the CPU cores that run our threads accordingly.
+static struct {
+    void *session;
+    int (*report)(void *session,int64_t nanos);
+    void (*close)(void *session);
+} hint;
+static void startHints(void) {
+    void *lib=dlopen("libandroid.so",RTLD_NOW);
+    if(!lib) return;
+    void *(*manager)(void)=(void*(*)(void))dlsym(lib,"APerformanceHint_getManager");
+    void *(*create)(void*,const int32_t*,size_t,int64_t)=
+        (void*(*)(void*,const int32_t*,size_t,int64_t))dlsym(lib,"APerformanceHint_createSession");
+    hint.report=(int(*)(void*,int64_t))dlsym(lib,"APerformanceHint_reportActualWorkDuration");
+    hint.close=(void(*)(void*))dlsym(lib,"APerformanceHint_closeSession");
+    if(!manager || !create || !hint.report || !hint.close) return;
+    // This thread, and the core's workers, which inherited the priority set in start().
+    int32_t tids[32]; size_t count=0;
+    DIR *tasks=opendir("/proc/self/task");
+    if(!tasks) return;
+    for(struct dirent *e;(e=readdir(tasks)) && count<32;) {
+        int tid=atoi(e->d_name);
+        if(tid>0 && (tid==gettid() || getpriority(PRIO_PROCESS,tid)==EMULATION_PRIORITY)) tids[count++]=tid;
+    }
+    closedir(tasks);
+    void *m=manager();
+    if(m) hint.session=create(m,tids,count,(int64_t)(1e9/fps));
+    __android_log_print(ANDROID_LOG_INFO,"Hyper64","performance hints: %s, %zu threads",hint.session?"on":"unavailable",count);
+}
+static void stopHints(void) {
+    if(hint.session) hint.close(hint.session);
+    hint.session=NULL;
+}
 JNIEXPORT jboolean JNICALL JNI(start)(JNIEnv *env,jclass cls,jstring dir,jstring id) {
     const char *d=(*env)->GetStringUTFChars(env,dir,NULL), *g=(*env)->GetStringUTFChars(env,id,NULL);
     snprintf(root,sizeof root,"%s",d);
@@ -426,7 +477,7 @@ JNIEXPORT jboolean JNICALL JNI(start)(JNIEnv *env,jclass cls,jstring dir,jstring
     (*env)->ReleaseStringUTFChars(env,dir,d);
     (*env)->ReleaseStringUTFChars(env,id,g);
     // Set before the core starts its worker threads, which inherit it.
-    setpriority(PRIO_PROCESS,gettid(),-8);
+    setpriority(PRIO_PROCESS,gettid(),EMULATION_PRIORITY);
     retro_set_environment(environment);
     retro_set_video_refresh(video);
     retro_hng64_set_frame_callback(video);
@@ -445,15 +496,16 @@ JNIEXPORT jboolean JNICALL JNI(start)(JNIEnv *env,jclass cls,jstring dir,jstring
     }
     return loaded;
 }
-static int64_t nanos(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC,&t);
-    return (int64_t)t.tv_sec*1000000000+t.tv_nsec;
-}
 JNIEXPORT jboolean JNICALL JNI(frame)(JNIEnv *env,jclass cls,jint k,jint a,jint b,jint r,jint l) {
     keys=k; x=a; y=b; gas=r; brake=l;
+    const int64_t began=nanos();
+    audioWait=0;
     retro_run();
     int64_t now=nanos();
+    if(hint.session) hint.report(hint.session,now-began-audioWait);
+    // The core creates its workers while it starts up, during the first frames.
+    static int started;
+    if(started<60 && ++started==60) startHints();
     if(now-fpsStart>=1000000000) {
         int shown=atomic_exchange(&frames,0);
         if(fpsStart) fps10=(int)(shown*1e10/(now-fpsStart)+.5);
@@ -469,6 +521,7 @@ JNIEXPORT jboolean JNICALL JNI(frame)(JNIEnv *env,jclass cls,jint k,jint a,jint 
 }
 JNIEXPORT void JNICALL JNI(stop)(JNIEnv *env,jclass cls) {
     closeAudio();
+    stopHints();
     if(loaded) retro_unload_game();
     retro_deinit();
     stopRendering();

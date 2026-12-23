@@ -19,8 +19,9 @@ public class Player extends Activity implements SurfaceHolder.Callback {
     static native float fps();
 
     // Internal resolution in tenths, as the core expects, and the screen filters (bridge.c order).
-    static final int[] SCALES={10,15,20,25,30};
-    static final String[] SCALE_NAMES={"1× native (512×448)","1.5× (768×672)","2× (1024×896)","2.5× (1280×1120)","3× (1536×1344)"};
+    static final int[] SCALES={10,15,20,25,30,35,40,50,60};
+    static final String[] SCALE_NAMES={"1× native (512×448)","1.5× (768×672)","2× (1024×896)","2.5× (1280×1120)","3× (1536×1344)",
+        "3.5× (1792×1568)","4× (2048×1792)","5× (2560×2240)","6× (3072×2688)"};
     static final String[] FILTERS={"Sharp","Smooth","Pixels","CRT"};
     static final String[] FILTER_NAMES={"Sharp: crisp, evenly scaled","Smooth: soft bilinear","Pixels: nearest neighbour","CRT: scanlines and mask"};
 
@@ -160,7 +161,7 @@ public class Player extends Activity implements SurfaceHolder.Callback {
         int current=0;
         for(int i=0;i<SCALES.length;i++)if(SCALES[i]==scale)current=i;
         TextView note=new TextView(this);
-        note.setText("Sharper 3D, drawn by the CPU. Each step costs more speed; turn on Show FPS to check it stays near 59.");
+        note.setText("Sharper 3D, drawn by the CPU. Each step costs more speed; turn on Show FPS to check it stays near 59. The racing games need the most. Sizes taller than your screen smooth the edges instead of adding detail.");
         note.setPadding(64,24,64,0);
         show(new AlertDialog.Builder(this).setTitle("Internal resolution").setView(note)
             .setSingleChoiceItems(SCALE_NAMES,current,(x,i)->{scale=SCALES[i];apply();x.dismiss();}));

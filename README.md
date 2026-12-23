@@ -22,7 +22,7 @@ Tap a game, acknowledge MAME warnings with an action button if prompted, press C
 
 The pause menu also has video settings, remembered between games:
 
-- **Resolution** draws the 3D at 1×, 1.5×, 2×, 2.5× or 3× the arcade's 512×448. Sprites, text and 2D backgrounds keep their original pixels. The 3D is drawn by the CPU, so each step costs speed. Turn on **Show FPS** and pick the highest setting that stays near 59 FPS.
+- **Resolution** draws the 3D at 1×, 1.5×, 2×, 2.5×, 3×, 3.5×, 4×, 5× or 6× the arcade's 512×448. Sprites, text and 2D backgrounds keep their original pixels. The 3D is drawn by the CPU, so each step costs speed. Turn on **Show FPS** and pick the highest setting that stays near 59 FPS; the racing games need the most power. Sizes taller than the screen (above about 2.5× on a 1080p phone) smooth the edges of the 3D rather than add detail.
 - **Screen filter** scales the picture to the screen on the GPU: Sharp (default, crisp pixels without uneven sizes), Smooth, Pixels or CRT (scanlines and a light RGB mask).
 
 ## Test scope
